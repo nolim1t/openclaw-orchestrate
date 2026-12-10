@@ -122,12 +122,15 @@ async function hbCriticalSection(fn) {
 }
 
 // --- paging ------------------------------------------------------------------
-// N2 fix (clawdina 08:20Z): V4 logged-and-returned — an undelivered page was
-// invisible to the cycle exit, so a breached stop going nowhere looked
-// identical to a quiet book. Any attempted-but-undelivered page now marks
-// the cycle FAILED (exit 1) so the automation surfaces it, not just the log.
+// N2 fix (clawdina 08:20Z + 08:35Z follow-up): V4 logged-and-returned — an
+// undelivered page was invisible to the cycle exit. V5 then fixed the unset
+// branch but left the spawn branch lying: the handlers set pageFailed on
+// close/error, i.e. AFTER page() returned and the exit was computed —
+// "the spawn is awaited (close event)" was prose the code didn't keep.
+// page() now returns a promise resolved on close/error, and every caller
+// awaits it before computing the exit.
 let pageFailed = false;
-function page(text) {
+async function page(text) {
   // finding 1: the text is DELIVERED — appended to the command, shell-quoted.
   // An unset WATCHDOG_PAGE_CMD logs-and-admits loudly (this is the open
   // rider decision — paging bot/channel — recorded in the draft as owed).
@@ -137,8 +140,10 @@ function page(text) {
   // the page is logged as NOT DELIVERED — never silently lost.
   try {
     const p = spawn(`${PAGE_CMD} ${shq(text)}`, { shell: true, stdio: ['ignore', 'ignore', 'pipe'] });
-    p.on('close', (code, sig) => { if (code !== 0) { err(`PAGE COMMAND FAILED (exit ${code ?? 'signal ' + sig}) — page text was: ${text}`); pageFailed = true; } });
-    p.on('error', (e) => { err(`PAGE NOT DELIVERED (spawn error: ${e && e.message}) — page text was: ${text}`); pageFailed = true; });
+    await new Promise((resolve) => {
+      p.on('close', (code, sig) => { if (code !== 0) { err(`PAGE COMMAND FAILED (exit ${code ?? 'signal ' + sig}) — page text was: ${text}`); pageFailed = true; } resolve(); });
+      p.on('error', (e) => { err(`PAGE NOT DELIVERED (spawn error: ${e && e.message}) — page text was: ${text}`); pageFailed = true; resolve(); });
+    });
   } catch (e) { err(`PAGE NOT DELIVERED (${e && e.message}) — page text was: ${text}`); pageFailed = true; }
 }
 
@@ -258,7 +263,7 @@ async function main() {
   const alerts = (r.out.match(/TRIAD-ALERT[^\n]*/g) || []);
   if (alerts.length > 0) {
     for (const a of alerts) err(`RELAY: ${a}`);
-    page(`WATCHDOG — ${alerts.length} TRIAD-ALERT(s) this cycle:\n${alerts.join('\n')}\n— relay to triad room; no close authority.`);
+    await page(`WATCHDOG — ${alerts.length} TRIAD-ALERT(s) this cycle:\n${alerts.join('\n')}\n— relay to triad room; no close authority.`);
   }
   if (g === null) err('gap UNMEASURABLE — previous heartbeat row unparseable; loudest flag, never "fine"');
   // finding 2: 660 < gap <= 1500 is explicitly classified, not silently clean
@@ -293,10 +298,10 @@ async function main() {
     execFileSync(process.execPath, [join(SCRIPTS, 'append-ledger.mjs'), '--target', join(SHARED, 'ledger.csv'), tmp], { stdio: 'inherit' });
     unlinkSync(tmp);
     log('ledger defect row filed');
-    page(`WATCHDOG: absent ${g}s — defect row filed.`);
+    await page(`WATCHDOG: absent ${g}s — defect row filed.`);
   } catch (e) {
     err(`DEFECT ROW FAILED TO FILE: ${e && e.message} — this error is itself a defect; page regardless of mute`);
-    page(`WATCHDOG: gap ${g}s AND defect row failed to file: ${e && e.message}`);
+    await page(`WATCHDOG: gap ${g}s AND defect row failed to file: ${e && e.message}`);
   }
   }
   if (g !== null && g > GAP_MISSED && g <= GAP_ABSENT) err(`gap ${g}s — 2-6 missed slots: loudest flag this cycle`);
@@ -306,13 +311,13 @@ async function main() {
   // N2: pageFailed is checked at EVERY exit below — an undelivered page
   // turns "clean" into a FAILED cycle (exit 1) so the automation reports it.
   const pageExit = () => (pageFailed ? 1 : 0);
-  if (r.killed) { err(`monitor timed out at ${MAX_RUNTIME_MS}ms`); page(`WATCHDOG: monitor wall-clock exceeded; investigate.`); return 1; }
+  if (r.killed) { err(`monitor timed out at ${MAX_RUNTIME_MS}ms`); await page(`WATCHDOG: monitor wall-clock exceeded; investigate.`); return 1; }
   if (r.code === 0) { log(`clean — exit 0, ${openPos} open position(s)`); return pageExit(); }
-  if (r.code === 1 || r.code === 3) { err(`monitor exit ${r.code} (data/config) — automation retries next slot`); if (!outageMuted) page(`WATCHDOG: monitor exit ${r.code}; retry next cycle.`); return pageExit(); }
+  if (r.code === 1 || r.code === 3) { err(`monitor exit ${r.code} (data/config) — automation retries next slot`); if (!outageMuted) await page(`WATCHDOG: monitor exit ${r.code}; retry next cycle.`); return pageExit(); }
   // exit 2 = defect in the monitor: HALT AND PAGE (exit-78 doctrine). The next
   // automation slot still fires; the PAGE is the halt, not the crash-loop.
   err(`monitor exit ${r.code} — DEFECT. Paging rider; book unwatched until a human looks.`);
-  page(`WATCHDOG: monitor exited ${r.code} (defect). Investigate monitor.mjs — book unwatched meanwhile.`);
+  await page(`WATCHDOG: monitor exited ${r.code} (defect). Investigate monitor.mjs — book unwatched meanwhile.`);
   return pageExit();
 }
 
@@ -329,6 +334,6 @@ main().then((c) => process.exit(c)).catch(async (e) => {
   err(`CRASH: ${e && e.stack ? e.stack : e}`);
   // finding 7 (V3): the crash page is defect-class — fires REGARDLESS of an
   // active override window. A scheduled outage never silences a new fault.
-  page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
+  await page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
   process.exit(2);
 });
