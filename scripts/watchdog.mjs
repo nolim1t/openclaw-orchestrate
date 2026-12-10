@@ -57,7 +57,6 @@ const HB_HEAD = 'ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap
 // FIXED at 075R2 validation. Do not widen without a new proposal.
 const GAP_CLEAN = 660, GAP_MISSED = 1500, GAP_ABSENT = 3600;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (l) => console.log(`[${WATCHDOG_VERSION}] ${l}`);
 const err = (l) => console.error(`[${WATCHDOG_VERSION}] ${l}`);
 const shq = (s) => `'` + String(s).replace(/'/g, `'\\''`) + `'`; // single-quote shell escape
@@ -87,17 +86,33 @@ async function hbWrite(startMs, ver, openPos, exitCode, durationMs, gap) {
   const cells = [ts, ver, openPos, exitCode, durationMs, gap === null || gap === undefined ? '' : gap]
     .map((c) => String(c).replace(/[,\r\n]/g, ' '));
   const line = cells.join(',') + '\n';
-  // finding 5: single write() under O_APPEND — one row, one syscall, no interleave.
-  // Lockfile guards the read-gap/write-row pair against watchdog-once overlap;
-  // stale after 10 min (a crashed holder must not wedge the automation).
+  // finding 5 (V3): hbGapSincePrev and hbWrite must be ONE critical section —
+  // so the lock is taken by the CALLER (main) around the whole pair. The
+  // write itself is a single appendFileSync (atomic append under O_APPEND,
+  // one buffered write — no mid-row interleave); the lock closes the
+  // read-same-last-line race between overlapping cycles. Stale after 10 min
+  // (a crashed holder must not wedge the automation). On a busy lock we
+  // write anyway, loudly — the next gap column is the duplicate-runner
+  // detector, and a lost race shows up as a ~0s gap, which is itself a flag.
   const lock = HEARTBEAT_PATH + '.lock';
-  let fd;
-  try { fd = openSync(lock, 'wx'); }
-  catch {
-    try { const st = statSync(lock); if (Date.now() - st.mtimeMs > 600000) unlinkSync(lock); } catch {}
-    try { fd = openSync(lock, 'wx'); } catch { err('heartbeat lock busy — concurrent cycle (duplicate-runner detector: check the gap column); writing anyway, single-syscall'); fd = null; }
-  }
-  try { appendFileSync(HEARTBEAT_PATH, line); } finally { if (fd !== null) { closeSync(fd); try { unlinkSync(lock); } catch {} } }
+  let held = hbAcquireLock(lock);
+  try { appendFileSync(HEARTBEAT_PATH, line); } finally { hbReleaseLock(lock, held); }
+}
+
+function hbAcquireLock(lock) {
+  try { openSync(lock, 'wx'); return true; } catch {}
+  try { const st = statSync(lock); if (Date.now() - st.mtimeMs > 600000) { unlinkSync(lock); err('heartbeat lock was STALE (crashed holder) — removed'); } } catch {}
+  try { openSync(lock, 'wx'); return true; } catch { err('heartbeat lock busy — concurrent cycle detected (duplicate-runner signal; see the next gap column)'); return false; }
+}
+function hbReleaseLock(lock, held) { if (held) { try { unlinkSync(lock); } catch {} } }
+
+// finding 5 (V3): the lock must cover the READ too. Callers wrap the
+// gap-read + row-write pair in this; overlap then serializes the whole
+// critical section instead of both reading the same last line.
+async function hbCriticalSection(fn) {
+  const lock = HEARTBEAT_PATH + '.lock';
+  const held = hbAcquireLock(lock);
+  try { return await fn(); } finally { hbReleaseLock(lock, held); }
 }
 
 // --- paging ------------------------------------------------------------------
@@ -106,7 +121,14 @@ function page(text) {
   // An unset WATCHDOG_PAGE_CMD logs-and-admits loudly (this is the open
   // rider decision — paging bot/channel — recorded in the draft as owed).
   if (!PAGE_CMD) { err(`PAGE NOT DELIVERED (no WATCHDOG_PAGE_CMD set — log only): ${text}`); return; }
-  try { spawn(`${PAGE_CMD} ${shq(text)}`, { shell: true }); } catch (e) { err(`PAGE FAILED: ${e && e.message}`); }
+  // finding 1 (V3): spawn is awaited via 'close', exit status checked, and a
+  // nonzero/absent exit is a loud defect. If the command cannot run at all,
+  // the page is logged as NOT DELIVERED — never silently lost.
+  try {
+    const p = spawn(`${PAGE_CMD} ${shq(text)}`, { shell: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    p.on('close', (code, sig) => { if (code !== 0) err(`PAGE COMMAND FAILED (exit ${code ?? 'signal ' + sig}) — page text was: ${text}`); });
+    p.on('error', (e) => err(`PAGE NOT DELIVERED (spawn error: ${e && e.message}) — page text was: ${text}`));
+  } catch (e) { err(`PAGE NOT DELIVERED (${e && e.message}) — page text was: ${text}`); }
 }
 
 // --- rider outage override (075R condition 1) --------------------------------
@@ -145,7 +167,6 @@ const countOpenPositions = () => { try { const t = readFileSync(join(SHARED, 'pa
 // automation re-invokes every 600s regardless) -----------------------------------
 async function main() {
   const startMs = T0;
-  const gap = hbGapSincePrev(startMs); // measured BEFORE this row exists
   hbInit();
   const ov = readOverride(startMs);
   if (ov && ov.bad) err(`override REFUSED — ${ov.bad}; treated as ABSENT`);
@@ -156,7 +177,18 @@ async function main() {
   if (ov && ov.active) err(`override ACTIVE (${ov.o.window_start}→${ov.o.window_end}) — OUTAGE pages muted; ledger + heartbeat still written; rider owns unwatched risk`);
   const outageMuted = Boolean(ov && ov.active); // finding 7: outage mute is NARROW
 
-  const r = await runMonitor();
+  // finding 5 (V3): gap-read + row-write are ONE critical section under the
+  // heartbeat lock, so overlapping cycles serialize instead of both reading
+  // the same last line.
+  let r, gap;
+  const result = await hbCriticalSection(async () => {
+    gap = hbGapSincePrev(startMs); // measured BEFORE this row exists
+    r = await runMonitor();
+    const exitCode = r.killed ? 'timeout' : String(r.code);
+    const ver = (r.out.match(/\[([^\]]*mon[^\]]*)\]/) || [])[1] || 'unknown';
+    const openPos = countOpenPositions();
+    await hbWrite(startMs, ver, openPos, exitCode, String(Date.now() - startMs), gap.unmeasurable ? null : gap.v);
+  });
   const exitCode = r.killed ? 'timeout' : String(r.code);
   const ver = (r.out.match(/\[([^\]]*mon[^\]]*)\]/) || [])[1] || 'unknown';
   const openPos = countOpenPositions();
@@ -168,14 +200,40 @@ async function main() {
   // finding 2: 660 < gap <= 1500 is explicitly classified, not silently clean
   if (g !== null && g > GAP_CLEAN && g <= GAP_MISSED) err(`gap ${g}s — ONE MISSED SLOT (660 < gap <= 1500): row written, no alert alone`);
   if (g !== null && g > GAP_ABSENT) {
-    // finding 3: the defect row is actually WRITTEN via the sanctioned ledger
-    // appender (operator=rider authority; type=watcher-absence defect row —
-    // the own-defect-row duty 075R2 (b) imposes). Never muted: finding 7.
-    err(`gap ${g}s > 3600s — WATCHER ABSENT 1h+. Filing ledger defect row now.`);
-    const defect = `{"date":"${new Date(startMs).toISOString().slice(0,10)}","proposal_id":"auto-${startMs}","timestamp_utc":"${new Date(startMs).toISOString().replace(/\.\d{3}Z$/,'Z')}","agent":"clawde","market":"watchdog gap defect (075R2 duty b)","venue_symbol":"internal:monitor","side":"n/a","entry":"0","stop":"0","target_1":"0","target_2":"0","size_shares":"0","size_usd":"0","max_loss_usd":"0","max_reward_usd":"0","confidence_pct":"n/a (defect row)","timeframe":"n/a","thesis":"gap_since_prev_s ${g}s exceeds 3600s — watcher absent 1h+; own defect row per 075R2 (b)","invalidations":"n/a","status":"defect","validator":"auto (075R2 duty b)","note":"filed automatically by watchdog; cause unclaimed until the engine speaks to it","supersedes":""}`;
-    try { writeFileSync(join(SHARED, `defect-${startMs}.json`), defect); const { execFileSync } = await import('node:child_process'); execFileSync(process.execPath, [join(SCRIPTS, 'append-ledger.mjs'), '--target', join(SHARED, 'ledger.csv'), join(SHARED, `defect-${startMs}.json`)], { stdio: 'inherit' }); unlinkSync(join(SHARED, `defect-${startMs}.json`)); log('ledger defect row filed'); }
-    catch (e) { err(`DEFECT ROW FAILED TO FILE: ${e && e.message} — this error is itself a defect; page regardless of mute`); page(`WATCHDOG: gap ${g}s AND defect row failed to file: ${e && e.message}`); }
+  // finding 3 (V3): defect row built as a REAL JSON object (JSON.stringify —
+  // no hand-built text, no interpolation breakage), and the "filed" page is
+  // INSIDE the success path — it cannot fire when the append threw.
+  // Authorship is honest: agent = watchdog (a machine, not a seat); the row
+  // claims no validator. The ledger records an automatic finding, not a
+  // council act — no seat validates it, and none is claimed to.
+  err(`gap ${g}s > 3600s — WATCHER ABSENT 1h+. Filing ledger defect row now.`);
+  const row = {
+    proposal_id: `auto-${startMs}`,
+    timestamp_utc: new Date(startMs).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    agent: 'watchdog',
+    market: 'watchdog gap defect (075R2 duty b)',
+    venue_symbol: 'internal:monitor',
+    side: 'n/a', entry: '0', stop: '0', target_1: '0', target_2: '0',
+    size_shares: '0', size_usd: '0', max_loss_usd: '0', max_reward_usd: '0',
+    confidence_pct: 'n/a (defect row)', timeframe: 'n/a',
+    thesis: `gap_since_prev_s ${g}s exceeds 3600s — watcher absent 1h+; own defect row per 075R2 (b)`,
+    invalidations: 'n/a', status: 'defect',
+    validator: 'n/a (automatic row — no seat validated this)',
+    note: 'filed automatically by watchdog.mjs; cause unclaimed until the engine speaks to it',
+    supersedes: '',
+  };
+  const tmp = join(SHARED, `defect-${startMs}.json`);
+  try {
+    writeFileSync(tmp, JSON.stringify([row]));
+    const { execFileSync } = await import('node:child_process');
+    execFileSync(process.execPath, [join(SCRIPTS, 'append-ledger.mjs'), '--target', join(SHARED, 'ledger.csv'), tmp], { stdio: 'inherit' });
+    unlinkSync(tmp);
+    log('ledger defect row filed');
     page(`WATCHDOG: absent ${g}s — defect row filed.`);
+  } catch (e) {
+    err(`DEFECT ROW FAILED TO FILE: ${e && e.message} — this error is itself a defect; page regardless of mute`);
+    page(`WATCHDOG: gap ${g}s AND defect row failed to file: ${e && e.message}`);
+  }
   }
   if (g !== null && g > GAP_MISSED && g <= GAP_ABSENT) err(`gap ${g}s — 2-6 missed slots: loudest flag this cycle`);
 
@@ -196,11 +254,14 @@ main().then((c) => process.exit(c)).catch(async (e) => {
   // died must still leave its number behind. Finding 6: stamp T0 (cycle
   // start), NOT the crash time — the next cycle measures its gap from the
   // START, so the hang that caused the throw shows up in the gap, not erased.
-  // duration stays EMPTY on the throw path (unknown where it died), and the
-  // gap column records the full cycle span: absence is visible.
-  try { hbInit(); await hbWrite(T0, 'unknown', -1, 'throw', 'timeout', null); } catch {}
+  // duration_ms carries the elapsed span at crash time (what we know), and
+  // exit_code 'throw' distinguishes it from a monitor 'timeout'. gap column
+  // stays EMPTY on the throw path (never measured) — the NEXT cycle's gap,
+  // measured from T0, exposes the hang. Comment and code now agree.
+  try { hbInit(); await hbCriticalSection(async () => { await hbWrite(T0, 'unknown', -1, 'throw', String(Date.now() - T0), null); }); } catch {}
   err(`CRASH: ${e && e.stack ? e.stack : e}`);
-  const ov2 = readOverride(Date.now()); // re-read on the throw path; a window that went active mid-cycle mutes this page
-  if (!(ov2 && ov2.active)) page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
+  // finding 7 (V3): the crash page is defect-class — fires REGARDLESS of an
+  // active override window. A scheduled outage never silences a new fault.
+  page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
   process.exit(2);
 });

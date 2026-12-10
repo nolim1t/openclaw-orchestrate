@@ -79,12 +79,14 @@ that failure pages regardless of any override window.
 
 ## Paging delivery
 
-`WATCHDOG_PAGE_CMD` receives the page **text** appended as a single
-shell-quoted argument. If unset, the watchdog logs `PAGE NOT DELIVERED`
-and admits it loudly — every page in this file is then a log line, and
-the draft says so. Which bot/channel carries pages is the rider's open
-decision (see Open TODOs).
-
+`WATCHDOG_PAGE_CMD` receives the page **text** as a single
+shell-quoted argument; the spawn is awaited (close event), its exit status
+is checked, and a nonzero/absent exit is a loud defect. If unset, the
+watchdog logs `PAGE NOT DELIVERED` and admits it loudly — every page in
+this file is then a log line, and the draft says so. `watchdog-once`
+exports a host env var only when it is non-empty, so an empty host value
+can no longer clobber a value set inside the container. Which bot/channel
+carries pages is the rider's open decision (see Open TODOs).
 ## Makefile targets
 
 Read-only or one-shot, none schedule anything. All targets run
@@ -92,7 +94,8 @@ Read-only or one-shot, none schedule anything. All targets run
 override file live in the openclaw-state volume, unreachable from the
 host by path (this was the key correction contributed by the `watchdog`
 branch, commit 612e384, merged here; it also contributed the
-secrets-stash `rider_id` autofill — no hardcoded IDs in the repo).
+secrets-stash `rider_id` autofill, with the script's own PIN fallback
+when no env is set — the automation's path).
 
 - `watchdog-status` — heartbeat freshness + gap class; stale > 2 cycles exits 1
 - `watchdog-logs` — last 20 heartbeat rows

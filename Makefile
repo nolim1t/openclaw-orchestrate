@@ -9,8 +9,10 @@
 #   the draft don't exist); (2) heartbeat schema locked to the adopted 075R2
 #   six-field header, drift rejected loudly; (3) staleness math in node inside
 #   the container (no GNU date on the host); (4) rider_id auto-filled at run
-#   time from the secrets stash (TELEGRAM_USER_ID) — no hardcoded IDs in the
-#   repo; (5) zero scheduling targets: the gateway automation (46d68d14) is
+#   time from the secrets stash (TELEGRAM_USER_ID). This repo does NOT claim
+#   "zero hardcoded IDs": the script carries a PINNED rider_id fallback literal
+#   (the automation sets no env); env/secrets always win over the pin.
+#   (5) zero scheduling targets: the gateway automation (46d68d14) is
 #   the scheduler of record (075R condition 4); every target is a read or a
 #   one-shot.
 # v3.3 (vs v3.2): NEW `make volume-seed` + `make volume-adopt` targets (the
@@ -604,12 +606,14 @@ watchdog-verify:
 watchdog-once:
 	@echo "🦴 One watchdog cycle (commissioning — the automation is the scheduler of record):"
 	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
-	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
-		-e WATCHDOG_PAGE_CMD='$(WATCHDOG_PAGE_CMD)' \
-		-e WATCHDOG_MAX_RUNTIME='$(WATCHDOG_MAX_RUNTIME)' \
-		-e WATCHDOG_OVERRIDE='$(WATCHDOG_OVERRIDE)' \
-		-e WATCHDOG_RIDER_ID='$(RIDER_ID)' \
-		$(CONTAINER_NAME) node '$(WATCHDOG_SCRIPT)' --once
+	@WD_ENV_ARGS=''; \
+	if [ -n "$(WATCHDOG_PAGE_CMD)" ]; then WD_ENV_ARGS="$$WD_ENV_ARGS WATCHDOG_PAGE_CMD='$(WATCHDOG_PAGE_CMD)'"; fi; \
+	if [ -n "$(WATCHDOG_MAX_RUNTIME)" ]; then WD_ENV_ARGS="$$WD_ENV_ARGS WATCHDOG_MAX_RUNTIME='$(WATCHDOG_MAX_RUNTIME)'"; fi; \
+	if [ -n "$(WATCHDOG_OVERRIDE)" ]; then WD_ENV_ARGS="$$WD_ENV_ARGS WATCHDOG_OVERRIDE='$(WATCHDOG_OVERRIDE)'"; fi; \
+	if [ -n "$(RIDER_ID)" ]; then WD_ENV_ARGS="$$WD_ENV_ARGS WATCHDOG_RIDER_ID='$(RIDER_ID)'"; fi; \
+	echo "  (env passed:$$WD_ENV_ARGS|empty host values are NOT exported — container-set values survive)"; \
+	cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		$(CONTAINER_NAME) sh -c "exec env $$WD_ENV_ARGS node '$(WATCHDOG_SCRIPT)' --once"
 
 watchdog-override:
 	@echo "📋 Rider override template — fill the <fields>, journal it in the council"
