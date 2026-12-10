@@ -3,6 +3,21 @@
 # rebuild-openclaw.sh (v1.5)
 # One-command, from-scratch rebuild of the OpenClaw triad stack.
 #
+#
+# CHANGELOG v1.6 (vs v1.5) — "volume era"
+#   - Portable sed: GNU (Linux) and BSD (macOS) -i both work via si() shim.
+#     v1.5 used `sed -i ''` which GNU sed rejects ('' is read as a filename).
+#   - NEW Phase 1.5: `make backup` BEFORE any teardown — the state dir now
+#     holds a living trading committee, not disposable scaffolding.
+#   - Storage-aware heals + inspection points 18/19: the generated compose
+#     must match STATE_STORAGE (volume on macOS, bind on Linux), and in
+#     volume mode the volume must exist and be seeded.
+#   - Legacy-volume adoption hint: openclaw-triad_openclaw-state (the
+#     project-prefixed volume from the override-era fix) -> openclaw-state.
+#   - Post-boot help now teaches `make repair` (stale lease) instead of the
+#     obsolete bind-mount doctor invocation.
+#
+
 # CHANGELOG v1.5 (vs v1.4) — "match generator v3.3"
 #   - NEW heals, matching what the v3.3 generator emits:
 #       * .tmp tmpfs + TMPDIR in compose (read_only fs requires a real
@@ -73,6 +88,22 @@ DEFAULT_ROSTER_RE='clawdia|clawdio|arbiter'
 # HELPERS
 ###############################################################################
 
+# si — portable in-place sed (v1.6). GNU sed treats `sed -i ''` as a file
+# named ''; BSD sed requires the empty arg. Detect once, dispatch always.
+si() {
+    if sed --version >/dev/null 2>&1; then
+        sed -i "$@"
+    else
+        sed -i '' "$@"
+    fi
+}
+# detect_state_storage — v3.4 contract: volume on macOS, bind on Linux.
+detect_state_storage() {
+    case "$(uname -s)" in
+        Darwin) echo "volume" ;;
+        *)      echo "bind"   ;;
+    esac
+}
 step() { printf '\n\033[1m▸ %s\033[0m\n' "$1"; }
 ok()   { printf '   [ok] %s\n' "$1"; }
 warn() { printf '   [!!] %s\n' "$1"; }
@@ -166,7 +197,7 @@ enforce_base_image() {
     local file="$1"
     [[ -f "$file" ]] || return 1
     if grep -E '^BASE_IMAGE=' "$file" >/dev/null 2>&1; then
-        sed -i '' -E 's/^BASE_IMAGE=.*/BASE_IMAGE='"${FORCED_BASE_IMAGE}"'/' "$file"
+        si -E 's/^BASE_IMAGE=.*/BASE_IMAGE='"${FORCED_BASE_IMAGE}"'/' "$file"
     else
         echo "BASE_IMAGE=${FORCED_BASE_IMAGE}" >> "$file"
     fi
@@ -184,7 +215,7 @@ enforce_base_image() {
 heal_compose_config_mount() {
     local cmp="$1" stripped=0
     if [[ -f "$cmp" ]] && grep -q 'openclaw.json:ro' "$cmp"; then
-        sed -i '' '/openclaw.json:ro/d' "$cmp"
+        si '/openclaw.json:ro/d' "$cmp"
         stripped=1
     fi
     return "$stripped"
@@ -202,7 +233,7 @@ heal_compose_tmp() {
         perl -0pi -e 's|(    tmpfs:\n)|${1}      - /home/openclaw/.tmp:uid=\$\{APP_UID\},gid=\$\{APP_GID\},mode=0700\n|' "$cmp"
         # fall back to literal uid/gid if compose vars weren't interpolated
         grep -q '/home/openclaw/.tmp:' "$cmp" \
-            || sed -i '' "/tmpfs:/a\\
+            || si "/tmpfs:/a\\
       - /home/openclaw/.tmp:uid=${uid},gid=${gid},mode=0700" "$cmp"
         healed=$((healed + 1))
     fi
@@ -210,7 +241,7 @@ heal_compose_tmp() {
     if grep -q 'TMPDIR: /home/openclaw/.tmp' "$cmp"; then
         :
     else
-        sed -i '' 's|      OPENCLAW_CONFIG_PATH: ${CONTAINER_STATE_DIR}/openclaw.json|&\n      TMPDIR: /home/openclaw/.tmp\n      TMP: /home/openclaw/.tmp|' "$cmp"
+        si 's|      OPENCLAW_CONFIG_PATH: ${CONTAINER_STATE_DIR}/openclaw.json|&\n      TMPDIR: /home/openclaw/.tmp\n      TMP: /home/openclaw/.tmp|' "$cmp"
         healed=$((healed + 1))
     fi
     return "$healed"
@@ -220,7 +251,7 @@ heal_compose_tmp() {
 heal_ownership_explicit() {
     local cfg="$1"
     grep -q 'ownership:' "$cfg" && return 1
-    sed -i '' 's/^  agents: {$/  agents: {\n    ownership: "explicit",/' "$cfg"
+    si 's/^  agents: {$/  agents: {\n    ownership: "explicit",/' "$cfg"
     grep -q 'ownership:' "$cfg"
 }
 
@@ -233,17 +264,17 @@ heal_schema_ghosts() {
     local cfg="$1" healed=0
 
     if grep -qE '^\s+(theme|role): "' "$cfg"; then
-        sed -i '' -E '/^[[:space:]]+(theme|role): "/d' "$cfg"
+        si -E '/^[[:space:]]+(theme|role): "/d' "$cfg"
         healed=$((healed + 1))
     fi
     if grep -q 'bindings:' "$cfg"; then
         perl -0pi -e 's/    \},\n    bindings: \[[^\]]*\]\n/    }\n/s' "$cfg"
-        grep -q 'bindings:' "$cfg" && { sed -i '' '/bindings:/d' "$cfg"; warn "bindings strip needed a blunt pass — check trailing commas"; }
+        grep -q 'bindings:' "$cfg" && { si '/bindings:/d' "$cfg"; warn "bindings strip needed a blunt pass — check trailing commas"; }
         healed=$((healed + 1))
     fi
     if grep -q 'swarm:' "$cfg"; then
         perl -0pi -e 's/  \},\n  swarm: (?:false|true)\n/  }\n/s' "$cfg"
-        grep -q 'swarm:' "$cfg" && { sed -i '' '/swarm:/d' "$cfg"; warn "swarm strip needed a blunt pass — check trailing commas"; }
+        grep -q 'swarm:' "$cfg" && { si '/swarm:/d' "$cfg"; warn "swarm strip needed a blunt pass — check trailing commas"; }
         healed=$((healed + 1))
     fi
     return "$healed"
@@ -283,7 +314,7 @@ heal_model_refs() {
     local cfg="$1" healed=0
 
     if grep -q 'id: "nanogpt/' "$cfg"; then
-        sed -i '' 's/id: "nanogpt\//id: "/g' "$cfg"
+        si 's/id: "nanogpt\//id: "/g' "$cfg"
         healed=$((healed + 1))
     fi
 
@@ -297,7 +328,7 @@ heal_model_refs() {
         if grep -qF "${pat}" "$cfg"; then
             local repl
             repl="$(printf '%s' "$pat" | sed 's|\(["[]\)|\1nanogpt/|')"
-            sed -i '' "s|${pat}|${repl}|g" "$cfg"
+            si "s|${pat}|${repl}|g" "$cfg"
             healed=$((healed + 1))
         fi
     done
@@ -308,8 +339,8 @@ heal_model_refs() {
 heal_sandbox_off() {
     local cfg="$1"
     if grep -q 'sandbox: { mode: "all"' "$cfg"; then
-        sed -i '' 's/sandbox: { mode: "all", scope: "agent", workspaceAccess: "none" }/sandbox: { mode: "off" }/' "$cfg"
-        sed -i '' '/sandbox/s/mode: "all"/mode: "off"/g' "$cfg"
+        si 's/sandbox: { mode: "all", scope: "agent", workspaceAccess: "none" }/sandbox: { mode: "off" }/' "$cfg"
+        si '/sandbox/s/mode: "all"/mode: "off"/g' "$cfg"
         return 0
     fi
     return 1
@@ -419,6 +450,23 @@ else
 fi
 
 ###############################################################################
+# PHASE 1.5 — BACK UP LIVE STATE BEFORE TEARDOWN (v1.6)
+# The state is a trading committee now: journals, ledgers, calibration.
+# Teardown without a backup is not an acceptable mode of failure.
+###############################################################################
+
+step "Backing up live state (make backup)"
+
+if ( cd "$ORCHESTRATE_DIR" && make backup ) >/dev/null; then
+    ok "Live state archived to ${HOME}/openclaw-backups/"
+else
+    warn "make backup failed (fresh install, or no state yet)"
+    [[ "$ASSUME_YES" == "true" ]] || confirm "Continue WITHOUT a live-state backup?"
+    warn "Continuing without state backup at operator request"
+fi
+
+
+###############################################################################
 # PHASE 2 — STOP EVERYTHING
 ###############################################################################
 
@@ -452,11 +500,17 @@ ok "Docker daemon responsive"
 # PHASE 3 — FLATTEN THE STATE DIR
 ###############################################################################
 
-step "Removing state directory: ${STATE_DIR}"
+step "Removing state directory: ${STATE_DIR} (host-side artifacts)"
 
 if [[ -d "$STATE_DIR" ]]; then
+    if [[ "$(detect_state_storage)" == "volume" ]] \
+       && docker volume inspect openclaw-state >/dev/null 2>&1; then
+        ok "Live state is volume-backed (openclaw-state) — deleting HOST dir only;"
+        ok "runtime databases, journals and ledgers SURVIVE in the volume."
+    else
+        warn "Bind mode: deleting the host dir deletes ALL live state (backup taken above)."
+    fi
     rm -rf "$STATE_DIR"
-    ok "State directory deleted (all agent DBs, leases, and journals gone)"
 else
     ok "No state directory existed"
 fi
@@ -480,7 +534,7 @@ else
 fi
 
 if grep -E '^BASE_IMAGE=' "$ENV_FILE" >/dev/null 2>&1; then
-    sed -i '' '/^BASE_IMAGE=/d' "$ENV_FILE"
+    si '/^BASE_IMAGE=/d' "$ENV_FILE"
     ok "Scrubbed existing BASE_IMAGE lines from .env"
 fi
 enforce_base_image "$ENV_FILE"
@@ -583,12 +637,12 @@ fi
 
 # 5.5.2 compose / Dockerfile python ghosts
 if [[ -f "$COMPOSE_FILE" ]] && grep -q 'python:3.11-slim' "$COMPOSE_FILE"; then
-    sed -i '' 's/python:3.11-slim/node:24-slim/g' "$COMPOSE_FILE"
+    si 's/python:3.11-slim/node:24-slim/g' "$COMPOSE_FILE"
     warn "docker-compose.yml healed: replaced hardcoded python base"
     HEALED=$((HEALED + 1))
 fi
 if grep -q 'python:3.11-slim' "${STATE_DIR}/Dockerfile" 2>/dev/null; then
-    sed -i '' 's/python:3.11-slim/node:24-slim/g' "${STATE_DIR}/Dockerfile"
+    si 's/python:3.11-slim/node:24-slim/g' "${STATE_DIR}/Dockerfile"
     warn "Dockerfile healed: replaced hardcoded python base"
     HEALED=$((HEALED + 1))
 fi
@@ -597,7 +651,7 @@ fi
 if [[ -f "$COMPOSE_FILE" ]] && grep -q 'mem_limit:' "$COMPOSE_FILE"; then
     CUR_MEM="$(grep -m1 'mem_limit:' "$COMPOSE_FILE" | awk '{print $2}')"
     if [[ "$CUR_MEM" != "$MEM_LIMIT_DESIRED" ]]; then
-        sed -i '' "s/mem_limit:.*/mem_limit: ${MEM_LIMIT_DESIRED}/" "$COMPOSE_FILE"
+        si "s/mem_limit:.*/mem_limit: ${MEM_LIMIT_DESIRED}/" "$COMPOSE_FILE"
         warn "mem_limit healed: ${CUR_MEM} -> ${MEM_LIMIT_DESIRED}"
         HEALED=$((HEALED + 1))
     else
@@ -675,6 +729,22 @@ if [[ "$HEALED" -gt 0 ]]; then
     ok "Self-heal complete: ${HEALED} repair(s) applied — generated files now override tag defaults"
 else
     ok "No healing needed — generated files already correct"
+fi
+
+# 5.5.7 (v1.6) storage-mode alignment: generated compose must match the
+# platform contract. Catches a stale generator tag emitting bind on macOS.
+DESIRED_STORAGE="$(detect_state_storage)"
+if grep -q 'openclaw-state:' "$COMPOSE_FILE"; then
+    FOUND_STORAGE="volume"
+else
+    FOUND_STORAGE="bind"
+fi
+if [[ "$FOUND_STORAGE" != "$DESIRED_STORAGE" ]]; then
+    warn "storage mismatch: compose is ${FOUND_STORAGE}, platform wants ${DESIRED_STORAGE} —"
+    warn "re-run 'make setup' with a v3.4+ generator (tag fetch may have pulled an old tag)"
+    HEALED=$((HEALED + 1))
+else
+    ok "compose storage mode matches platform (${DESIRED_STORAGE})"
 fi
 
 ###############################################################################
@@ -864,6 +934,34 @@ else
     ok "17. Skipped (no catalog override or nanogpt era off — builtin defaults assumed consistent)"
 fi
 
+# 18. (v1.6) compose storage mode matches the platform contract
+DESIRED_STORAGE="$(detect_state_storage)"
+if [[ "$DESIRED_STORAGE" == "volume" ]]; then
+    inspect "18. compose mounts named volume openclaw-state" \
+        grep -q 'openclaw-state:' "$COMPOSE_FILE"
+else
+    inspect "18. compose bind-mounts the host state dir" \
+        grep -q 'OPENCLAW_HOST_STATE_DIR}' "$COMPOSE_FILE"
+fi
+
+# 19. (v1.6, volume mode) the volume exists and is seeded — an EMPTY
+# volume boots to "Missing config" (the 2026-12-09 chown/seed lesson).
+if [[ "$DESIRED_STORAGE" == "volume" ]]; then
+    if docker volume inspect openclaw-state >/dev/null 2>&1; then
+        SEEDED="$(docker run --rm -v openclaw-state:/s:ro alpine \
+            sh -c 'test -f /s/openclaw.json && echo yes || echo no' 2>/dev/null || echo no)"
+        if [[ "$SEEDED" == "yes" ]]; then
+            ok "19. volume openclaw-state present and seeded"
+        else
+            warn "19. volume openclaw-state EXISTS but is EMPTY — seed it:"
+            warn "      make volume-seed   # copies scaffolding + chowns 501:20"
+            soft_warn=$((soft_warn + 1))
+        fi
+    else
+        ok "19. volume not yet created (fresh install) — run 'make volume-seed' then boot"
+    fi
+fi
+
 if [[ "$fail_count" -gt 0 ]]; then
     die "${fail_count} inspection check(s) failed — NOT building.
     Even after self-heal, something is wrong upstream (generator or tag).
@@ -962,5 +1060,20 @@ Confirmation the triad is alive:
 Then register the Telegram channel (once):
   make telegram
 
-Paste the last 40 log lines back to Lumo either way.
+IF boot exits 78 on a stale gateway lease (expected after ANY restore):
+
+  make repair                 # inspects the lease, prints the fingerprint
+  make repair FINGERPRINT=<the-printed-hash>   # confirm IMMEDIATELY
+                                             # (the hash rotates per attempt)
+  then: make docker-up
+
+IF boot reports 'Missing config' in volume mode:
+
+  make volume-seed            # scaffold + chown into openclaw-state
+  make docker-up
+
+Legacy migration (one-time, from the 2026-12-09 override-era volume):
+
+  make volume-adopt            # copies openclaw-triad_openclaw-state ->
+                               # openclaw-state, then removes the legacy volume
 EOF

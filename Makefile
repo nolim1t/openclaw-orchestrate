@@ -1,8 +1,21 @@
 #!/usr/bin/env bash
 #
-# Makefile for OpenClaw Triad Orchestration (v3.1 — secrets-stash + telegram)
+# Makefile for OpenClaw Triad Orchestration (v3.3 — volume lifecycle + bind-ready)
 # Place this in ~/openclaw-orchestrate/Makefile
 #
+# v3.3 (vs v3.2): NEW `make volume-seed` + `make volume-adopt` targets (the
+#   generator/rebuild/post-boot help all reference them). Storage-mode
+#   dispatch: backup/stash/restore/repair now work in BOTH modes —
+#   volume (macOS, required: virtiofs bind trips the sqlite publication
+#   guard) and bind (native Linux, where bind is correct). .PHONY completed
+#   (pre-wipe-backup was silently missing). Stale comment/help defaults
+#   fixed (canonical volume is openclaw-state — generator v3.4 pins the
+#   name, no compose project prefix).
+# v3.2 (vs v3.1): live state moved into a named Docker volume (the Colima
+#   bind-mount snapshot fix) — backup/stash/restore/_restore-confirm now
+#   operate on the VOLUME, not the host dir. New `make repair` target
+#   (offline recover-lock + doctor sidecar, with FINGERPRINT= override for
+#   stale gateway leases). status and wipe are volume-aware.
 # v3.1 (vs v3): NEW `make telegram` target (runtime channel registration —
 #   the README/.env.example reference it as the canonical path); fixed the
 #   unclosed-quote syntax error in the status target's Secrets line that
@@ -19,21 +32,33 @@
 #   make secrets-restore  # Push stash -> live .env
 #   make setup            # Regenerate the stack using .env values
 #   make docker-build     # Build the container image
+#   make volume-seed      # (volume mode) Scaffold + chown state INTO the volume
+#   make volume-adopt     # (volume mode, one-time) Legacy prefixed volume -> openclaw-state
 #   make docker-up        # Start the Gateway
 #   make docker-down      # Stop containers (state preserved)
 #   make telegram         # Register the Telegram channel (once, post-boot)
 #   make clean            # Remove containers + image (state preserved)
+#   make backup           # Snapshot live state to ~/openclaw-backups/ (mode-aware)
+#   make stash            # Pull openclaw.json + .env out of live state, mirror to Proton Drive
+#   make backup-offsite   # Backup + stash + upload archive (full offsite sync)
+#   make restore          # Restore live state from the local archive + stash
+#   make restore-offsite  # Pull everything from Proton Drive and restore
+#   make repair           # Offline recover-lock + doctor (stale lease)
 #   make wipe             # DANGER: remove ALL state (typed confirmation)
 #   make logs             # Follow Gateway logs live
 #   make logs-system      # Last 100 log lines
 #   make shell            # Shell into the container
-#   make status           # Deployment + state directory health
+#   make status           # Deployment + state health (mode-aware)
 #   make agents           # Show the configured roster
 #   make help             # This reference
 #
 
 SHELL := /bin/bash
-.PHONY: init backup backup-offsite restore restore-offsite stash _restore-confirm secrets-save secrets-restore setup docker-build docker-up docker-down telegram clean wipe logs logs-system shell status agents help
+.PHONY: init backup backup-volume backup-bind backup-offsite restore restore-volume \
+		restore-bind restore-offsite stash stash-volume stash-bind _restore-confirm \
+		_restore-confirm-bind secrets-save secrets-restore setup docker-build docker-up \
+		docker-down telegram clean pre-wipe-backup wipe logs logs-system shell status \
+		agents repair volume-seed volume-adopt help
 
 # =============================================================================
 # CONFIGURATION (override via environment or .env file)
@@ -41,6 +66,36 @@ SHELL := /bin/bash
 
 OPENCLAW_STATE_DIR ?= $(HOME)/.openclaw
 ORCHESTRATE_DIR := $(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
+
+# ---- State storage (v3.3 — matches generator v3.4 contract) ------------------
+# "volume" = live state in a named Docker volume. REQUIRED on macOS
+#   (colima/Docker Desktop): the virtiofs translation layer makes OpenClaw's
+#   snapshot publication guard fail deterministically ("staging directory
+#   changed", exit 78) on ANY database. Verified 2026-12-09 across two
+#   OpenClaw versions, three known-good DBs, and a fresh VM.
+#   See docs/INCIDENT-2026-12-09.md.
+# "bind"   = host-dir bind mount. CORRECT on native Linux: same kernel, same
+#   filesystem, no translation layer, host tools see the files directly.
+STATE_STORAGE ?= $(shell uname -s | grep -q Darwin && echo volume || echo bind)
+# Canonical volume name. Generator v3.4 pins `name: openclaw-state` in the
+# compose file, so docker creates it WITHOUT the project prefix.
+STATE_VOLUME ?= openclaw-state
+# Legacy volume from the 2026-12-09 override-era fix (compose-prefixed).
+# One-time migration only: make volume-adopt copies it into STATE_VOLUME.
+LEGACY_VOLUME ?= openclaw-triad_openclaw-state
+
+# Must match APP_UID / APP_GID in docker.env — every volume restore/seed
+# chowns the files to this pair (learned the hard way: root-owned 600 files
+# inside the volume read as "Missing config"). On a Linux bind host set
+# these to the runtime user's uid:gid.
+VOL_UID ?= 501
+VOL_GID ?= 20
+# Offline repair sidecar (make repair) runs this OpenClaw version.
+OPENCLAW_REPAIR_VERSION ?= 2026.11.8
+# Optional: pass the lease fingerprint from a recover-lock error message.
+#   make repair                       # inspect / doctor
+#   make repair FINGERPRINT=<hash>    # straight to --confirm (use the LATEST hash!)
+FINGERPRINT ?=
 
 # Backup variables
 PROTON_DRIVE_CMD ?= $(ORCHESTRATE_DIR)/proton-drive
@@ -66,6 +121,21 @@ SECRETS_EXAMPLE ?= $(ENV_DIR)/.env.example
 CONTAINER_NAME ?= openclaw-triad
 
 DOCKER_ENABLE ?= true
+
+# ---- Storage-mode dispatch (v3.3) --------------------------------------------
+# backup / stash / restore route to the right implementation per platform;
+# repair picks the right mount for its sidecar.
+ifeq ($(STATE_STORAGE),volume)
+backup:  backup-volume
+stash:   stash-volume
+restore: restore-volume
+REPAIR_STATE_MOUNT := -v $(STATE_VOLUME):/home/openclaw/.openclaw
+else
+backup:  backup-bind
+stash:   stash-bind
+restore: restore-bind
+REPAIR_STATE_MOUNT := -v $(OPENCLAW_STATE_DIR):/home/openclaw/.openclaw
+endif
 
 # =============================================================================
 # INITIALIZATION
@@ -155,21 +225,76 @@ setup:
 	@echo "✓ Setup complete — re-run 'make setup' any time you change .env"
 
 # =============================================================================
-# DEPLOYMENT
+# VOLUME LIFECYCLE (volume mode only)
 # =============================================================================
 
+# Seed the state volume from the host scaffolding (post-setup, post-wipe, or
+# fresh install). chown is NOT optional: root-owned 600 files read as
+# "Missing config" at boot (2026-12-09 lesson).
+volume-seed:
+	@test "$(STATE_STORAGE)" = "volume" || { echo "❌ volume-seed only applies in volume mode (STATE_STORAGE=$(STATE_STORAGE))."; exit 1; }
+	@echo "📥 Seeding volume $(STATE_VOLUME) from $(OPENCLAW_STATE_DIR)..."
+	@test -f "$(OPENCLAW_STATE_DIR)/openclaw.json" \
+		|| { echo "❌ Run 'make setup' first (no scaffolding to seed)."; exit 1; }
+	docker run --rm \
+		-v $(STATE_VOLUME):/dst \
+		-v $(OPENCLAW_STATE_DIR):/src:ro \
+		alpine sh -c 'cp -a /src/. /dst/ && chown -R $(VOL_UID):$(VOL_GID) /dst'
+	@docker run --rm -v $(STATE_VOLUME):/s:ro alpine \
+		sh -c 'test -f /s/openclaw.json' \
+		|| { echo "❌ Seed verification failed (openclaw.json not present in volume)."; exit 1; }
+	@echo "✓ Volume seeded — 'make docker-up'"
+
+# One-time migration: adopt the legacy compose-prefixed volume (from the
+# 2026-12-09 override-era fix) into the canonical openclaw-state volume.
+volume-adopt:
+	@test "$(STATE_STORAGE)" = "volume" || { echo "❌ volume-adopt only applies in volume mode (STATE_STORAGE=$(STATE_STORAGE))."; exit 1; }
+	@echo "🔁 Adopting legacy volume $(LEGACY_VOLUME) -> $(STATE_VOLUME)..."
+	@docker volume inspect $(LEGACY_VOLUME) >/dev/null 2>&1 \
+		|| { echo "❌ Legacy volume $(LEGACY_VOLUME) not found (nothing to adopt)."; exit 1; }
+	@if docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		echo "❌ $(STATE_VOLUME) already exists — refusing to overwrite. Remove it first if intentional:"; \
+		echo "     docker volume rm $(STATE_VOLUME)"; \
+		exit 1; \
+	fi
+	docker volume create $(STATE_VOLUME)
+	docker run --rm \
+		-v $(LEGACY_VOLUME):/src:ro \
+		-v $(STATE_VOLUME):/dst \
+		alpine sh -c 'cp -a /src/. /dst/ && chown -R $(VOL_UID):$(VOL_GID) /dst'
+	@echo "   Contents: $$(docker run --rm -v $(STATE_VOLUME):/s:ro alpine du -sh /s)"
+	@echo "✓ Adopted. Boot with 'make docker-up', and AFTER verifying a clean boot:"
+	@echo "     docker volume rm $(LEGACY_VOLUME)"
+
 # =============================================================================
-# BACKUP / RESTORE — rolling archive + config stash, mirrored to Proton Drive
+# BACKUP / RESTORE — mode-aware (volume on macOS, bind on native Linux),
+# config stash mirrored to Proton Drive.
 #
-#   make backup            Snapshot ~/.openclaw (minus config) to ~/openclaw-backups/
-#   make stash             Mirror openclaw.json + .env locally and to /my-files/openclaw
+#   make backup            Tar live state (config excluded) to ~/openclaw-backups/
+#   make stash            Copy openclaw.json + .env out of live state + upload
 #   make backup-offsite    Backup + stash + upload archive (full offsite sync)
-#   make restore           Restore from local archive + local stash mirror
+#   make restore           Restore from local archive + stash mirror
 #   make restore-offsite   Pull everything from Proton Drive and restore
 # =============================================================================
 
-backup:
-	@echo "💾 Backing up $(OPENCLAW_STATE_DIR) (config excluded — see 'make stash')..."
+backup-volume:
+	@echo "💾 Backing up volume $(STATE_VOLUME) (config excluded — see 'make stash')..."
+	@docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1 || { echo "❌ Volume $(STATE_VOLUME) not found — is the stack deployed?"; exit 1; }
+	@mkdir -p "$(BACKUP_DIR)"
+	docker run --rm \
+		-v $(STATE_VOLUME):/src:ro \
+		-v $(BACKUP_DIR):/dst \
+		alpine tar -czf /dst/$(PROTON_REMOTE_FILE).tmp \
+		--exclude='./openclaw.json' \
+		--exclude='./node_modules' \
+		--exclude='./.git' \
+		-C /src .
+	mv "$(BACKUP_ARCHIVE).tmp" "$(BACKUP_ARCHIVE)"
+	@echo "✓ Archive saved: $(BACKUP_ARCHIVE)"
+	@ls -lh "$(BACKUP_ARCHIVE)"
+
+backup-bind:
+	@echo "💾 Backing up host state dir $(OPENCLAW_STATE_DIR) (bind mode, config excluded — see 'make stash')..."
 	@test -d "$(OPENCLAW_STATE_DIR)" || { echo "❌ Nothing to back up — $(OPENCLAW_STATE_DIR) not found."; exit 1; }
 	@mkdir -p "$(BACKUP_DIR)"
 	tar -czf "$(BACKUP_ARCHIVE).tmp" \
@@ -181,8 +306,27 @@ backup:
 	@echo "✓ Archive saved: $(BACKUP_ARCHIVE)"
 	@ls -lh "$(BACKUP_ARCHIVE)"
 
-stash:
-	@echo "🗄  Stashing config files..."
+stash-volume:
+	@echo "🗄  Stashing config files from volume $(STATE_VOLUME)..."
+	@test -x "$(PROTON_DRIVE_CMD)" || { echo "❌ proton-drive CLI not found at $(PROTON_DRIVE_CMD)"; exit 1; }
+	@docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1 || { echo "❌ Volume $(STATE_VOLUME) not found."; exit 1; }
+	@mkdir -p "$(STASH_DIR)"
+	docker run --rm \
+		-v $(STATE_VOLUME):/src:ro \
+		-v $(STASH_DIR):/dst \
+		alpine sh -c 'for f in $(STASH_FILES); do \
+			test -f /src/$$f || { echo "❌ $$f missing in volume"; exit 1; }; \
+			cp /src/$$f /dst/; \
+		done'
+	@chmod 600 "$(STASH_DIR)/.env"
+	"$(PROTON_DRIVE_CMD)" filesystem upload -c replace \
+		"$(STASH_DIR)/openclaw.json" \
+		"$(STASH_DIR)/.env" \
+		"$(PROTON_REMOTE_FOLDER)"
+	@echo "✓ Config stash uploaded to $(PROTON_REMOTE_FOLDER)"
+
+stash-bind:
+	@echo "🗄  Stashing config files from $(OPENCLAW_STATE_DIR) (bind mode)..."
 	@test -x "$(PROTON_DRIVE_CMD)" || { echo "❌ proton-drive CLI not found at $(PROTON_DRIVE_CMD)"; exit 1; }
 	@mkdir -p "$(STASH_DIR)"
 	@for f in $(STASH_FILES); do \
@@ -191,8 +335,8 @@ stash:
 	done
 	@chmod 600 "$(STASH_DIR)/.env"
 	"$(PROTON_DRIVE_CMD)" filesystem upload -c replace \
-		"$(OPENCLAW_STATE_DIR)/openclaw.json" \
-		"$(OPENCLAW_STATE_DIR)/.env" \
+		"$(STASH_DIR)/openclaw.json" \
+		"$(STASH_DIR)/.env" \
 		"$(PROTON_REMOTE_FOLDER)"
 	@echo "✓ Config stash uploaded to $(PROTON_REMOTE_FOLDER)"
 
@@ -201,9 +345,14 @@ backup-offsite: backup stash
 	"$(PROTON_DRIVE_CMD)" filesystem upload -c replace "$(BACKUP_ARCHIVE)" "$(PROTON_REMOTE_FOLDER)"
 	@echo "✓ Offsite sync complete — Proton Drive retains prior versions."
 
-restore:
+restore-volume:
 	@test -f "$(BACKUP_ARCHIVE)" || { echo "❌ No local archive at $(BACKUP_ARCHIVE). Try 'make restore-offsite'."; exit 1; }
 	@$(MAKE) --no-print-directory _restore-confirm \
+		ARCHIVE="$(BACKUP_ARCHIVE)" CONFIG_SRC="$(STASH_DIR)"
+
+restore-bind:
+	@test -f "$(BACKUP_ARCHIVE)" || { echo "❌ No local archive at $(BACKUP_ARCHIVE). Try 'make restore-offsite'."; exit 1; }
+	@$(MAKE) --no-print-directory _restore-confirm-bind \
 		ARCHIVE="$(BACKUP_ARCHIVE)" CONFIG_SRC="$(STASH_DIR)"
 
 restore-offsite:
@@ -217,28 +366,126 @@ restore-offsite:
 		"$(PROTON_REMOTE_FOLDER)/.env" \
 		"$(STASH_DIR)"
 	@chmod 600 "$(STASH_DIR)/.env"
+ifeq ($(STATE_STORAGE),volume)
 	@$(MAKE) --no-print-directory _restore-confirm \
 		ARCHIVE="$(BACKUP_ARCHIVE)" CONFIG_SRC="$(STASH_DIR)"
+else
+	@$(MAKE) --no-print-directory _restore-confirm-bind \
+		ARCHIVE="$(BACKUP_ARCHIVE)" CONFIG_SRC="$(STASH_DIR)"
+endif
 
 _restore-confirm:
-	@echo "⚠️  This will overwrite $(OPENCLAW_STATE_DIR)"
+	@test -f "$(ARCHIVE)" || { echo "❌ Archive not found: $(ARCHIVE)"; exit 1; }
+	@echo "⚠️  This will OVERWRITE everything inside volume $(STATE_VOLUME)"
 	@echo "   Archive:  $(ARCHIVE) ($$(du -h '$(ARCHIVE)' | cut -f1))"
 	@echo "   Configs:  from $(CONFIG_SRC)"
-	@read -p "Type 'RESTORE to confirm: " CONFIRM && \
+	@read -p "Type 'RESTORE' to confirm: " CONFIRM && \
 		[ "$$CONFIRM" = "RESTORE" ] || { echo "Aborted"; exit 1; }
+	@echo "🛑 Stopping the gateway first (never restore into a live volume)..."
+	@if [ -f "$(COMPOSE_FILE)" ]; then \
+		cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) down; \
+	else \
+		docker rm -f $(CONTAINER_NAME) 2>/dev/null || true; \
+	fi
+	@docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1 || \
+		{ echo "❌ Volume $(STATE_VOLUME) missing — run 'make docker-up' once to create it, then retry."; exit 1; }
+	@echo "🗑  Clearing current volume contents..."
+	docker run --rm -v $(STATE_VOLUME):/dst alpine find /dst -mindepth 1 -delete
+	@echo "📥 Extracting archive into the volume..."
+	docker run --rm \
+		-v $(STATE_VOLUME):/dst \
+		-v $(patsubst %/,%,$(dir $(ARCHIVE))):/archive:ro \
+		alpine tar -xzf /archive/$(notdir $(ARCHIVE)) -C /dst
+	@echo "🔑 Restoring configs from stash..."
+	docker run --rm \
+		-v $(STATE_VOLUME):/dst \
+		-v "$(CONFIG_SRC)":/cfg:ro \
+		alpine sh -c 'for f in $(STASH_FILES); do \
+			if [ -f /cfg/$$f ]; then \
+				cp /cfg/$$f /dst/$$f && echo "   ✓ $$f restored from stash"; \
+			else \
+				echo "   ⚠  $$f not in stash — restored state may be incomplete"; \
+			fi; \
+		done'
+	@echo "👤 Fixing ownership ($(VOL_UID):$(VOL_GID)) — must match APP_UID/APP_GID in docker.env..."
+	docker run --rm -v $(STATE_VOLUME):/dst alpine chown -R $(VOL_UID):$(VOL_GID) /dst
+	@echo "✓ Restored. Run 'make docker-up' to boot."
+	@echo "ℹ  If boot exits 78 citing a stale gateway lease: 'make repair' (paste the reported"
+	@echo "   fingerprint into: make repair FINGERPRINT=<hash> — always the LATEST one printed)."
+
+# Bind mode (native Linux): the archive is a plain host-dir tarball. We
+# extract OVER the existing dir (no destructive clear) — files present in
+# the archive overwrite, but files created since the backup are NOT removed.
+_restore-confirm-bind:
+	@test -f "$(ARCHIVE)" || { echo "❌ Archive not found: $(ARCHIVE)"; exit 1; }
+	@echo "⚠️  This will OVERWRITE $(OPENCLAW_STATE_DIR) from the archive (bind mode)."
+	@echo "   Note: files created AFTER the backup are kept, not deleted."
+	@echo "   Archive:  $(ARCHIVE) ($$(du -h '$(ARCHIVE)' | cut -f1))"
+	@echo "   Configs:  from $(CONFIG_SRC)"
+	@read -p "Type 'RESTORE' to confirm: " CONFIRM && \
+		[ "$$CONFIRM" = "RESTORE" ] || { echo "Aborted"; exit 1; }
+	@echo "🛑 Stopping the gateway first..."
+	@if [ -f "$(COMPOSE_FILE)" ]; then \
+		cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) down; \
+	else \
+		docker rm -f $(CONTAINER_NAME) 2>/dev/null || true; \
+	fi
 	@mkdir -p "$(OPENCLAW_STATE_DIR)"
+	@echo "📥 Extracting archive into $(OPENCLAW_STATE_DIR)..."
 	tar -xzf "$(ARCHIVE)" -C "$$(dirname $(OPENCLAW_STATE_DIR))"
+	@echo "🔑 Restoring configs from stash..."
 	@for f in $(STASH_FILES); do \
 		if [ -f "$(CONFIG_SRC)/$$f" ]; then \
-			cp "$(CONFIG_SRC)/$$f" "$(OPENCLAW_STATE_DIR)/"; \
-			echo "   ✓ $$f restored from stash"; \
+			cp "$(CONFIG_SRC)/$$f" "$(OPENCLAW_STATE_DIR)/$$f" && echo "   ✓ $$f restored from stash"; \
 		else \
 			echo "   ⚠  $$f not in stash — restored state may be incomplete"; \
 		fi; \
 	done
 	@chmod 600 "$(ENV_FILE)" 2>/dev/null || true
-	@echo "✓ Restored. Run 'make setup' && 'make docker-up' to resume."
-	
+	@echo "✓ Restored. Run 'make docker-up' to boot."
+	@echo "ℹ  If boot exits 78 citing a stale gateway lease: 'make repair' (paste the reported"
+	@echo "   fingerprint into: make repair FINGERPRINT=<hash> — always the LATEST one printed)."
+
+# =============================================================================
+# REPAIR — offline sidecar (stale lease + doctor). Stops the gateway, then
+# runs recover-lock (and doctor --fix) as VOL_UID with a writable cache/tmp.
+# Mounts the volume in volume mode, the host state dir in bind mode.
+# Use FINGERPRINT= from the newest error message.
+# =============================================================================
+
+repair:
+	@echo "🩺 Offline repair against $(STATE_STORAGE) state (gateway will be stopped)..."
+	@if [ -f "$(COMPOSE_FILE)" ]; then \
+		cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) down; \
+	else \
+		docker rm -f $(CONTAINER_NAME) 2>/dev/null || true; \
+	fi
+	docker run --rm -it --user $(VOL_UID):$(VOL_GID) \
+		$(REPAIR_STATE_MOUNT) \
+		--tmpfs /home/openclaw/.cache:uid=$(VOL_UID),gid=$(VOL_GID),mode=0700 \
+		--tmpfs /tmp:uid=$(VOL_UID),gid=$(VOL_GID),mode=0700,exec \
+		-e HOME=/home/openclaw \
+		-e npm_config_cache=/tmp/.npm \
+		-e npm_config_prefix=/tmp/npm \
+		-e npm_config_userconfig=/tmp/.npmrc \
+		-e npm_config_globalconfig=/tmp/.npmglobalrc \
+		-w /tmp \
+		node:24-slim bash -c '\
+			npm install -g openclaw@$(OPENCLAW_REPAIR_VERSION) >/dev/null 2>&1 && \
+			export PATH=/tmp/npm/bin:$$PATH && \
+			if [ -n "$(FINGERPRINT)" ]; then \
+				openclaw gateway recover-lock --confirm "$(FINGERPRINT)"; \
+			else \
+				openclaw gateway recover-lock; \
+			fi && \
+			openclaw doctor --fix; echo "EXIT: $$?"'
+	@echo "ℹ  If a lease fingerprint was printed above, immediately rerun:"
+	@echo "     make repair FINGERPRINT=<the-printed-hash>"
+
+# =============================================================================
+# DEPLOYMENT
+# =============================================================================
+
 docker-build:
 	@echo "🐳 Building Docker image..."
 	@test -f "$(COMPOSE_FILE)" || { echo "❌ docker-compose.yml not found. Run 'make setup' first."; exit 1; }
@@ -283,7 +530,7 @@ clean:
 	@test -f "$(COMPOSE_FILE)" || { echo "⚠️  No compose file found"; exit 0; }
 	cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) down
 	@docker rmi openclaw-triad:local 2>/dev/null || true
-	@echo "✓ Cleanup complete (state preserved in $(OPENCLAW_STATE_DIR))"
+	@echo "✓ Cleanup complete (state preserved)"
 
 pre-wipe-backup: backup-offsite
 
@@ -291,23 +538,31 @@ wipe: pre-wipe-backup
 	@echo "☣️  DANGER: This will remove ALL OpenClaw state — journals, ledgers, calibration!"
 	@read -p "Type 'WIPE' to confirm: " CONFIRM && \
 		[ "$$CONFIRM" = "WIPE" ] || { echo "Aborted"; exit 1; }
+	@if [ -f "$(COMPOSE_FILE)" ]; then \
+		cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) down; \
+	fi
+	@if [ "$(STATE_STORAGE)" = "volume" ]; then \
+		docker volume rm $(STATE_VOLUME) 2>/dev/null \
+			|| echo "   (volume $(STATE_VOLUME) already gone)"; \
+	fi
 	rm -rf $(OPENCLAW_STATE_DIR)
-	@echo "✓ Wiped. Latest backup kept in $(BACKUP_DIR). Run 'make init' + 'make restore' to recover."
+	@echo "✓ Wiped. Latest backup kept in $(BACKUP_DIR)."
+	@echo "   Recover with: make init && make secrets-restore && make restore"
 
 # =============================================================================
 # MONITORING & DEBUGGING
 # =============================================================================
 
 logs:
-	@test -f "$(COMPOSE_FILE)" || { echo "❌ No compose file found"; exit 1; }
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
 	cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) logs -f
 
 logs-system:
-	@test -f "$(COMPOSE_FILE)" || { echo "❌ No compose file found"; exit 1; }
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
 	cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) logs --tail=100
 
 shell:
-	@test -f "$(COMPOSE_FILE)" || { echo "❌ No compose file found"; exit 1; }
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
 	cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec $(CONTAINER_NAME) /bin/bash
 
 agents:
@@ -323,20 +578,35 @@ status:
 	@test -f "$(COMPOSE_FILE)" || { echo "   No Docker deployment found"; return 0; }
 	cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) ps || true
 	@echo ""
-	@echo "📁 State directory: $(OPENCLAW_STATE_DIR)"
-	@test -f "$(OPENCLAW_STATE_DIR)/openclaw.json" && \
-		echo "   Config: present" || echo "   Config: MISSING"
+	@if [ "$(STATE_STORAGE)" = "volume" ]; then \
+		echo "📦 State volume: $(STATE_VOLUME)"; \
+		if docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+			echo "   Volume: present"; \
+			docker run --rm -v $(STATE_VOLUME):/src:ro alpine sh -c '\
+				for f in openclaw.json .env state/openclaw.sqlite; do \
+					if [ -f /src/$$f ]; then echo "   In volume: $$f — present"; \
+					else echo "   In volume: $$f — MISSING"; fi; \
+				done'; \
+		else \
+			echo "   Volume: MISSING — fresh install? Run 'make volume-seed' then 'make docker-up'."; \
+		fi; \
+	else \
+		echo "📁 Live state (bind mode): $(OPENCLAW_STATE_DIR)"; \
+		for f in openclaw.json .env state/openclaw.sqlite; do \
+			if [ -f "$(OPENCLAW_STATE_DIR)/$$f" ]; then echo "   $$f — present"; \
+			else echo "   $$f — MISSING"; fi; \
+		done; \
+	fi
+	@echo ""
+	@echo "📁 Host orchestration dir: $(OPENCLAW_STATE_DIR) (compose files; live data only in bind mode)"
+	@test -f "$(COMPOSE_FILE)" && \
+		echo "   Compose file: present" || echo "   Compose file: MISSING"
 	@test -f "$(ENV_FILE)" && \
 		echo "   Secrets: present ($(ENV_FILE))" || \
 		echo "   Secrets: MISSING (try 'make secrets-restore')"
 	@test -f "$(SECRETS_STASH)" && \
 		echo "   Stash:   present ($(SECRETS_STASH))" || \
 		echo "   Stash:   not yet saved (run 'make secrets-save')"
-	@test -d "$(OPENCLAW_STATE_DIR)/agents" && \
-		echo "   Agent dirs: $$(ls -1 $(OPENCLAW_STATE_DIR)/agents 2>/dev/null | tr '\n' ' ')" || \
-		echo "   Agents: not initialized"
-	@test -f "$(OPENCLAW_STATE_DIR)/state/openclaw.sqlite" && \
-		echo "   Runtime DB: present" || echo "   Runtime DB: not yet created"
 
 # =============================================================================
 # HELP
@@ -352,20 +622,32 @@ help:
 	@echo "  make secrets-restore  Restore stash -> live .env"
 	@echo "  make setup            Regenerate the stack using .env values"
 	@echo "  make docker-build     Build the container image"
-	@echo "  make docker-up         Start the gateway"
-	@echo "  make docker-down       Stop containers"
-	@echo "  make telegram          Register Telegram channel (once, post-boot)"
-	@echo "  make clean             Remove containers + image (state preserved)"
-	@echo "  make wipe              DANGER: remove ALL state (confirm required)"
-	@echo "  make backup           Snapshot ~/.openclaw to a rolling local archive"
+	@echo "  make volume-seed      (volume mode) Scaffold + chown state INTO the volume"
+	@echo "  make volume-adopt     (volume mode) Adopt legacy prefixed volume -> openclaw-state"
+	@echo "  make docker-up        Start the gateway"
+	@echo "  make docker-down      Stop containers"
+	@echo "  make telegram         Register Telegram channel (once, post-boot)"
+	@echo "  make clean            Remove containers + image (state preserved)"
+	@echo "  make backup           Snapshot live state to a rolling local archive"
+	@echo "  make stash            Pull openclaw.json + .env out of live state, upload"
 	@echo "  make backup-offsite   Backup + upload archive to Proton Drive"
-	@echo "  make restore          Restore from the local archive"
+	@echo "  make restore          Restore live state from the local archive"
 	@echo "  make restore-offsite  Download from Proton Drive and restore"
-	@echo "  make logs              Follow gateway logs"
-	@echo "  make logs-system       Last 100 lines of logs"
-	@echo "  make shell              Shell into the container"
-	@echo "  make agents            Show roster, preset, and model lineup"
-	@echo "  make status            Deployment and state health (incl. stash)"
+	@echo "  make repair           Offline recover-lock + doctor (stale lease)"
+	@echo "  make wipe             DANGER: remove ALL state (confirm required)"
+	@echo "  make logs             Follow gateway logs"
+	@echo "  make logs-system      Last 100 lines of logs"
+	@echo "  make shell            Shell into the container"
+	@echo "  make agents           Show roster, preset, and model lineup"
+	@echo "  make status           Deployment and state health (incl. stash)"
+	@echo ""
+	@echo "Environment knobs:"
+	@echo "  STATE_STORAGE         (auto: volume on macOS, bind on native Linux)"
+	@echo "  STATE_VOLUME          (default openclaw-state — canonical, unprefixed)"
+	@echo "  LEGACY_VOLUME         (default openclaw-triad_openclaw-state — for volume-adopt)"
+	@echo "  VOL_UID / VOL_GID     (default 501/20 — must match APP_UID/APP_GID in docker.env)"
+	@echo "  OPENCLAW_REPAIR_VERSION (default 2026.11.8)"
+	@echo "  FINGERPRINT=<hash>    (for 'make repair' lease confirmation)"
 	@echo ""
 	@echo "Workflow:"
 	@echo "  1. make init"
@@ -374,6 +656,8 @@ help:
 	@echo "       AGENT_ROSTER, PERSONALITY_PRESET, model lineup"
 	@echo "  3. make secrets-save   # persist keys + lineup to the stash"
 	@echo "  4. make setup"
-	@echo "  5. make docker-build && make docker-up"
-	@echo "  6. make telegram        # once, after first successful boot"
+	@echo "  5. make docker-build"
+	@echo "  6. (volume mode, fresh install only) make volume-seed"
+	@echo "  7. make docker-up"
+	@echo "  8. make telegram        # once, after first successful boot"
 	@echo ""
