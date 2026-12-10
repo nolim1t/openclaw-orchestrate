@@ -6,8 +6,8 @@
 # v3.4 (vs v3.3): WATCHDOG TARGETS integrated from clawde proposal 076b, with
 #   corrections: (1) all watchdog operations run in-container via compose exec
 #   (heartbeat/scripts live in the openclaw-state volume — host paths from
-#   the draft don't exist); (2) heartbeat schema locked to watchdog.mjs's own
-#   7-field header, drift rejected loudly; (3) staleness math in node inside
+#   the draft don't exist); (2) heartbeat schema locked to the adopted 075R2
+#   six-field header, drift rejected loudly; (3) staleness math in node inside
 #   the container (no GNU date on the host); (4) rider_id auto-filled at run
 #   time from the secrets stash (TELEGRAM_USER_ID) — no hardcoded IDs in the
 #   repo; (5) zero scheduling targets: the gateway automation (46d68d14) is
@@ -553,12 +553,15 @@ watchdog-status:
 			const p=process.env.WD_HB; \
 			if(!fs.existsSync(p)){console.log("❌ no heartbeat file at "+p+" — has the automation ever fired?");process.exit(1);} \
 			const L=fs.readFileSync(p,"utf8").trim().split("\n"); \
-			const exp="timestamp_utc,cycle,monitor_exit,alerts,unmarked,muted,note"; \
+			const exp="ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap_since_prev_s"; \
 			if(L[0]!==exp){console.log("✗ HEADER DRIFT — expected ["+exp+"] got ["+L[0]+"]");process.exit(1);} \
 			const last=L[L.length-1].split(","); \
 			const ageMin=(Date.now()-Date.parse(last[0]))/60000; \
+			const gap=last[5]; const gapS=gap===""?"(first row)":gap+"s"; \
+			let cls="clean"; if(gap>3600)cls="ABSENT>1h — DEFECT ROW DUE"; else if(gap>1500)cls="2-6 missed slots — loudest flag"; else if(gap>660)cls="ONE MISSED SLOT"; else if(gap==="")cls="(first row)"; \
 			console.log("  last : "+L[L.length-1]); \
-			console.log("  age  : "+ageMin.toFixed(1)+"min | exit "+last[2]+" | alerts "+last[3]+" | unmarked "+last[4]+" | muted "+last[5]+" | "+last[6]); \
+			console.log("  age  : "+ageMin.toFixed(1)+"min | "+last[1]+" | exit "+last[3]+" | "+last[2]+" open | "+last[4]+"ms | gap "+gapS); \
+			console.log("  class: "+cls+"  (fixed 075R2 thresholds: 660/1500/3600s — not widenable)"); \
 			if(ageMin>Number(process.env.WD_STALE)){console.log("❌ STALE — silence is a defect (075R cond 2)");process.exit(1);} \
 			console.log("  ✓ fresh");'
 
@@ -585,8 +588,8 @@ watchdog-verify:
 			else{console.log("  ✗ watchdog.mjs MISSING at "+process.env.WD_SC);ok=false;} \
 			if(fs.existsSync(process.env.WD_HB)){ \
 				const h=fs.readFileSync(process.env.WD_HB,"utf8").split("\n")[0]; \
-				const exp="timestamp_utc,cycle,monitor_exit,alerts,unmarked,muted,note"; \
-				if(h===exp){console.log("  ✓ heartbeat file present, header matches watchdog.mjs (7 fields)");} \
+				const exp="ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap_since_prev_s"; \
+				if(h===exp){console.log("  ✓ heartbeat file present, header matches 075R2 spec (six fields)");} \
 				else{console.log("  ✗ HEADER DRIFT: expected ["+exp+"] got ["+h+"]");ok=false;} \
 			} else {console.log("  ✗ heartbeat file missing — run a cycle first: make watchdog-once");ok=false;} \
 			if(fs.existsSync(process.env.WD_OV)){console.log("  ⚠ override file present — check watchdog-override-status");} \

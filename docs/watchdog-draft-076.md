@@ -55,7 +55,12 @@ mutes the **page only** — ledger rows are always written.
 
 ## Makefile targets
 
-Read-only or one-shot, none schedule anything:
+Read-only or one-shot, none schedule anything. All targets run
+**in-container** via `docker compose exec` — the heartbeat, scripts, and
+override file live in the openclaw-state volume, unreachable from the
+host by path (this was the key correction contributed by the `watchdog`
+branch, commit 612e384, merged here; it also contributed the
+secrets-stash `rider_id` autofill — no hardcoded IDs in the repo).
 
 - `watchdog-status` — heartbeat freshness + gap class; stale > 2 cycles exits 1
 - `watchdog-logs` — last 20 heartbeat rows
