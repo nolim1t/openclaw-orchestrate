@@ -86,18 +86,17 @@ async function hbWrite(startMs, ver, openPos, exitCode, durationMs, gap) {
   const cells = [ts, ver, openPos, exitCode, durationMs, gap === null || gap === undefined ? '' : gap]
     .map((c) => String(c).replace(/[,\r\n]/g, ' '));
   const line = cells.join(',') + '\n';
-  // finding 5 (V3): hbGapSincePrev and hbWrite must be ONE critical section —
-  // so the lock is taken by the CALLER (main) around the whole pair. The
-  // write itself is a single appendFileSync (atomic append under O_APPEND,
-  // one buffered write — no mid-row interleave); the lock closes the
-  // read-same-last-line race between overlapping cycles. Stale after 10 min
-  // (a crashed holder must not wedge the automation). On a busy lock we
-  // write anyway, loudly — the next gap column is the duplicate-runner
-  // detector, and a lost race shows up as a ~0s gap, which is itself a flag.
-  const lock = HEARTBEAT_PATH + '.lock';
-  let held = hbAcquireLock(lock);
-  try { appendFileSync(HEARTBEAT_PATH, line); } finally { hbReleaseLock(lock, held); }
+  // R5 fix (clawdina 07:21Z): when called INSIDE hbCriticalSection the lock
+  // is already held — re-acquiring would report our own process as a
+  // concurrent cycle, and our earlier V3 did exactly that (the lock "busy"
+  // lines and paired near-0s rows were self-inflicted, not overlap). The
+  // write is one appendFileSync (O_APPEND, no mid-row interleave).
+  if (hbLockHeld) { appendFileSync(HEARTBEAT_PATH, line); return; }
+  const held = hbAcquireLock(HEARTBEAT_PATH + '.lock');
+  try { appendFileSync(HEARTBEAT_PATH, line); } finally { hbReleaseLock(HEARTBEAT_PATH + '.lock', held); }
 }
+
+let hbLockHeld = false;
 
 function hbAcquireLock(lock) {
   try { openSync(lock, 'wx'); return true; } catch {}
@@ -111,8 +110,10 @@ function hbReleaseLock(lock, held) { if (held) { try { unlinkSync(lock); } catch
 // critical section instead of both reading the same last line.
 async function hbCriticalSection(fn) {
   const lock = HEARTBEAT_PATH + '.lock';
+  if (hbLockHeld) return fn(); // nested — outer section already serializes us
   const held = hbAcquireLock(lock);
-  try { return await fn(); } finally { hbReleaseLock(lock, held); }
+  hbLockHeld = true;
+  try { return await fn(); } finally { hbLockHeld = false; hbReleaseLock(lock, held); }
 }
 
 // --- paging ------------------------------------------------------------------
@@ -152,7 +153,11 @@ function readOverride(nowMs) {
 // --- one monitor cycle ---------------------------------------------------------
 function runMonitor() {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [MONITOR, '--quiet'], { cwd: SCRIPTS, stdio: ['ignore', 'pipe', 'pipe'] });
+    // R2 fix (clawdina 07:21Z): --quiet suppresses the cycle-header line that
+    // carries the version token, so monitor_version read 'unknown' forever.
+    // Drop --quiet: the extra output is cheap; a versionless heartbeat is a
+    // broken instrument.
+    const p = spawn(process.execPath, [MONITOR], { cwd: SCRIPTS, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', killed = false;
     const t = setTimeout(() => { killed = true; p.kill('SIGKILL'); }, MAX_RUNTIME_MS);
     p.stdout.on('data', (d) => { out += d; });
@@ -161,10 +166,45 @@ function runMonitor() {
   });
 }
 
-const countOpenPositions = () => { try { const t = readFileSync(join(SHARED, 'paper_book.csv'), 'utf8'); return t.trim().split('\n').slice(1).filter((l) => /,open,/.test(l)).length; } catch { return -1; } };
+// R1 fix (clawdina 07:21Z): the naive /,open,/ regex matches nothing in a
+// status-last CSV, and would have counted suffixed correction rows anyway.
+// This mirrors the monitor's own reader exactly — parse the header, find
+// the status column by NAME, drop terminal rows, drop suffixed correction
+// rows, drop parent rows whose close-children exist. The heartbeat must
+// agree with the engine that actually watches the book.
+const countOpenPositions = () => {
+  try {
+    const t = readFileSync(join(SHARED, 'paper_book.csv'), 'utf8');
+    const lines = t.trim().split('\n');
+    if (lines.length < 2) return 0;
+    const hdr = lines[0].split(',').map((h) => h.trim());
+    const si = hdr.indexOf('status');
+    const ii = hdr.indexOf('position_id');
+    if (si < 0 || ii < 0) return -1; // header drift — unmeasurable, never 0
+    const TERMINAL = new Set(['closed', 'void', 'voided', 'voided-not-filled']);
+    const SUFFIXES = ['-close', '-void', '-void2', '-void3', '-fix', '-fix2', '-fix3', '-correction', '-close2', '-retire'];
+    const rows = lines.slice(1).map((l) => l.split(','));
+    const ids = new Set(rows.map((r) => (r[ii] || '').trim()));
+    return rows.filter((r) => {
+      const id = (r[ii] || '').trim();
+      if (TERMINAL.has((r[si] || '').trim().toLowerCase())) return false;
+      if (SUFFIXES.some((s) => id.endsWith(s))) return false;
+      for (const o of ids) if (o !== id && o.startsWith(id + '-')) return false;
+      return true;
+    }).length;
+  } catch { return -1; }
+};
 
-// --- main (one cycle; --once accepted for the Makefile contract; the
-// automation re-invokes every 600s regardless) -----------------------------------
+// --- main -----------------------------------------------------------------------
+// R6 fix (clawdina 07:21Z): --once is a real, parsed, documented contract
+// (the Makefile passes it) — not a stray ignored argument. Every invocation
+// is one cycle either way; --once is explicit and honored; anything else
+// with --forever-style intent is rejected loudly rather than silently
+// misread.
+const WARGV = process.argv.slice(2);
+if (WARGV.includes('--once')) { /* one cycle — this is the contract */ }
+else if (WARGV.length > 0) { err(`unknown argument(s): ${WARGV.join(' ')} — --once is the only flag; the automation needs none (one cycle is the script's nature)`); }
+
 async function main() {
   const startMs = T0;
   hbInit();
@@ -180,22 +220,31 @@ async function main() {
   // finding 5 (V3): gap-read + row-write are ONE critical section under the
   // heartbeat lock, so overlapping cycles serialize instead of both reading
   // the same last line.
-  let r, gap;
+  let r, gap, openPos;
   const result = await hbCriticalSection(async () => {
     gap = hbGapSincePrev(startMs); // measured BEFORE this row exists
     r = await runMonitor();
     const exitCode = r.killed ? 'timeout' : String(r.code);
     const ver = (r.out.match(/\[([^\]]*mon[^\]]*)\]/) || [])[1] || 'unknown';
-    const openPos = countOpenPositions();
+    openPos = countOpenPositions();
     await hbWrite(startMs, ver, openPos, exitCode, String(Date.now() - startMs), gap.unmeasurable ? null : gap.v);
   });
-  const exitCode = r.killed ? 'timeout' : String(r.code);
-  const ver = (r.out.match(/\[([^\]]*mon[^\]]*)\]/) || [])[1] || 'unknown';
-  const openPos = countOpenPositions();
-  await hbWrite(startMs, ver, openPos, exitCode, String(Date.now() - startMs), gap.unmeasurable ? null : gap.v);
+  // R5 fix (clawdina 07:21Z): the second hbWrite below was a pure repeat of
+  // the row just written inside the critical section — every cycle since
+  // 07:14Z produced TWO rows. Deleted. `r` and `gap` are set above.
 
   // lateness classes — FIXED at 075R2
   const g = gap.unmeasurable ? null : gap.v;
+  // R3 fix (clawdina 07:21Z) — THE highest-consequence gap: the monitor
+  // prints TRIAD-ALERT when a stop or target crosses, and the watchdog
+  // relayed it nowhere. page() was never handed the one message that says
+  // a stop was breached. An alert in monitor output now pages REGARDLESS
+  // of any override window (same defect class as gaps/crashes).
+  const alerts = (r.out.match(/TRIAD-ALERT[^\n]*/g) || []);
+  if (alerts.length > 0) {
+    for (const a of alerts) err(`RELAY: ${a}`);
+    page(`WATCHDOG — ${alerts.length} TRIAD-ALERT(s) this cycle:\n${alerts.join('\n')}\n— relay to triad room; no close authority.`);
+  }
   if (g === null) err('gap UNMEASURABLE — previous heartbeat row unparseable; loudest flag, never "fine"');
   // finding 2: 660 < gap <= 1500 is explicitly classified, not silently clean
   if (g !== null && g > GAP_CLEAN && g <= GAP_MISSED) err(`gap ${g}s — ONE MISSED SLOT (660 < gap <= 1500): row written, no alert alone`);
