@@ -558,6 +558,13 @@ watchdog-status:
 			const L=fs.readFileSync(p,"utf8").trim().split("\n"); \
 			const exp="ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap_since_prev_s"; \
 			if(L[0]!==exp){console.log("✗ HEADER DRIFT — expected ["+exp+"] got ["+L[0]+"]");process.exit(1);} \
+			/* health BEFORE freshness (rider 2026-12-10): a crashed watchdog \
+			   still writes rows, so a dead engine reads fresh. Allowed exit \
+			   codes: 0 clean, 1/3 data-retry next slot. throw/timeout/exit-2 \
+			   are "fresh but dead" and fail here. Header excluded (slice(1)). */ \
+			const rows=L.slice(1).slice(-5); \
+			const bad=rows.filter(r=>{const e=r.split(",")[3];return !(e==="0"||e==="1"||e==="3");}).length; \
+			if(bad){console.log("❌ "+bad+"/"+rows.length+" latest rows unhealthy (last exit "+rows[rows.length-1].split(",")[3]+") — fresh ≠ healthy");process.exit(1);} \
 			const last=L[L.length-1].split(","); \
 			const ageMin=(Date.now()-Date.parse(last[0]))/60000; \
 			const gap=last[5]; const gapS=gap===""?"(first row)":gap+"s"; \
