@@ -103,6 +103,7 @@ Any other argument is **rejected**: the watchdog names the unknown flag,
 exits 2, and runs NOTHING — no cycle, no heartbeat row. A rejection that
 warns and continues is a lie about its own behavior, and this one no
 longer does that.
+
 ## Makefile targets
 
 Read-only or one-shot, none schedule anything. All targets run

@@ -72,12 +72,12 @@
 #
 
 SHELL := /bin/bash
-.PHONY: init backup backup-volume backup-bind backup-offsite restore restore-volume watchdog-status watchdog-logs watchdog-once watchdog-override watchdog-override-status watchdog-verify \
+.PHONY: init backup backup-volume backup-bind backup-offsite restore restore-volume \
 		restore-bind restore-offsite stash stash-volume stash-bind _restore-confirm \
 		_restore-confirm-bind secrets-save secrets-restore setup docker-build docker-up \
 		docker-down telegram clean pre-wipe-backup wipe logs logs-system shell status \
 		agents repair volume-seed volume-adopt \
-		watchdog-status watchdog-logs watchdog-verify watchdog-once \
+		watchdog-status watchdog-logs watchdog-once watchdog-override watchdog-override-status watchdog-verify
 		watchdog-override watchdog-override-status help
 
 # =============================================================================
@@ -113,18 +113,6 @@ VOL_GID ?= 20
 # Offline repair sidecar (make repair) runs this OpenClaw version.
 OPENCLAW_REPAIR_VERSION ?= 2026.11.8
 
-# ---- Watchdog (076 draft — see docs/watchdog-draft-076.md) ------------------
-# Liveness for the monitor loop: heartbeat + gap accounting around the
-# gateway automation (scheduler of record). Targets are read-only or
-# ONE-SHOT — none schedules anything; a second runner would double the
-# cycle rate and manufacture the duplicate-row defect by construction.
-WATCHDOG_PAGE_CMD ?=
-WATCHDOG_MAX_RUNTIME ?= 120
-# Optional: pass the lease fingerprint from a recover-lock error message.
-#   make repair                       # inspect / doctor
-#   make repair FINGERPRINT=<hash>    # straight to --confirm (use the LATEST hash!)
-FINGERPRINT ?=
-
 # Backup variables
 PROTON_DRIVE_CMD ?= $(ORCHESTRATE_DIR)/proton-drive
 PROTON_REMOTE_FOLDER ?= /my-files/openclaw
@@ -150,16 +138,33 @@ CONTAINER_NAME ?= openclaw-triad
 
 DOCKER_ENABLE ?= true
 
-# ---- Watchdog (v3.4 — from clawde 076b, corrected for volume state) ----------
+# ---- Watchdog (076 draft — docs/watchdog-draft-076.md; v3.4 — from 076b, ------
+# ------ corrected for volume state; the two former config blocks FOLDED) ------
+# Liveness for the monitor loop: heartbeat + gap accounting around the
+# gateway automation (scheduler of record). Targets are read-only or
+# ONE-SHOT — none schedules anything; a second runner would double the
+# cycle rate and manufacture the duplicate-row defect by construction.
 # CONTAINER-internal paths: state lives in the openclaw-state volume; these
 # targets never touch host files. All knob passing goes through compose
 # exec -e, evaluated at recipe runtime.
+#
+# Pager command (unset = pages are log lines + FAILED cycle exits; naming
+# the pager bot/channel is the rider's open decision — see draft Open TODOs).
+WATCHDOG_PAGE_CMD ?=
+# Monitor wall-clock cap, seconds: beyond this the cycle is killed and
+# pages 'monitor timed out'.
+WATCHDOG_MAX_RUNTIME ?= 120
 WATCHDOG_SCRIPT ?= /home/openclaw/.openclaw/workspace-triad/shared/scripts/watchdog.mjs
 WATCHDOG_HEARTBEAT ?= /home/openclaw/.openclaw/workspace-triad/shared/watchdog-heartbeat.csv
 WATCHDOG_OVERRIDE ?= /home/openclaw/.openclaw/workspace-triad/shared/watcher-override.json
 # Heartbeat older than this many minutes = defect row due (075R cond 2).
 # Default = 2x the 10-min cycle.
 WATCHDOG_STALE_MIN ?= 20
+
+# Optional: pass the lease fingerprint from a recover-lock error message.
+#   make repair                       # inspect / doctor
+#   make repair FINGERPRINT=<hash>    # straight to --confirm (use the LATEST hash!)
+FINGERPRINT ?=
 
 # Rider identity for override windows (075R cond 1). Read at run time from
 # the secrets stash (authoritative — survives wipes and rebuilds), falling
@@ -568,6 +573,7 @@ watchdog-status:
 			const last=L[L.length-1].split(","); \
 			const ageMin=(Date.now()-Date.parse(last[0]))/60000; \
 			const gap=last[5]; const gapS=gap===""?"(first row)":gap+"s"; \
+			/* thresholds MUST match scripts/watchdog.mjs GAP_CLEAN/GAP_MISSED/GAP_ABSENT (fixed 075R2 — not widenable) */ \
 			let cls="clean"; if(gap>3600)cls="ABSENT>1h — DEFECT ROW DUE"; else if(gap>1500)cls="2-6 missed slots — loudest flag"; else if(gap>660)cls="ONE MISSED SLOT"; else if(gap==="")cls="(first row)"; \
 			console.log("  last : "+L[L.length-1]); \
 			console.log("  age  : "+ageMin.toFixed(1)+"min | "+last[1]+" | exit "+last[3]+" | "+last[2]+" open | "+last[4]+"ms | gap "+gapS); \

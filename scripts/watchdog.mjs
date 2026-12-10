@@ -55,7 +55,7 @@ const T0 = Date.now(); // cycle start, shared by main AND the throw path (findin
 const WATCHDOG_VERSION = '076-watchdog/2';
 const HB_HEAD = 'ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap_since_prev_s';
 // FIXED at 075R2 validation. Do not widen without a new proposal.
-const GAP_CLEAN = 660, GAP_MISSED = 1500, GAP_ABSENT = 3600;
+const GAP_CLEAN = 660, GAP_MISSED = 1500, GAP_ABSENT = 3600; // fixed 075R2 — duplicated in the Makefile watchdog-status snippet; keep both in lockstep
 
 const log = (l) => console.log(`[${WATCHDOG_VERSION}] ${l}`);
 const err = (l) => console.error(`[${WATCHDOG_VERSION}] ${l}`);
