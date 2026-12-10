@@ -161,7 +161,8 @@ WATCHDOG_STALE_MIN ?= 20
 
 # Rider identity for override windows (075R cond 1). Read at run time from
 # the secrets stash (authoritative — survives wipes and rebuilds), falling
-# back to the live .env. NEVER hardcoded, never committed to this repo.
+# back to the live .env. The script's own fallback literal is a PIN so the
+# automation (which sets no env) still validates overrides; env wins over it.
 RIDER_ID ?= $(shell RIDER_ID_VALUE=$$(grep -m1 -E '^TELEGRAM_USER_ID=' "$(SECRETS_STASH)" 2>/dev/null | cut -d= -f2); \
 	if [ -z "$$RIDER_ID_VALUE" ]; then RIDER_ID_VALUE=$$(grep -m1 -E '^TELEGRAM_USER_ID=' "$(ENV_FILE)" 2>/dev/null | cut -d= -f2); fi; \
 	echo "$$RIDER_ID_VALUE")
@@ -607,6 +608,7 @@ watchdog-once:
 		-e WATCHDOG_PAGE_CMD='$(WATCHDOG_PAGE_CMD)' \
 		-e WATCHDOG_MAX_RUNTIME='$(WATCHDOG_MAX_RUNTIME)' \
 		-e WATCHDOG_OVERRIDE='$(WATCHDOG_OVERRIDE)' \
+		-e WATCHDOG_RIDER_ID='$(RIDER_ID)' \
 		$(CONTAINER_NAME) node '$(WATCHDOG_SCRIPT)' --once
 
 watchdog-override:

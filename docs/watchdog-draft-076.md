@@ -55,6 +55,36 @@ mutes the **page only** — and that mute is *enforced*: `page()` is
 gated on the validated `ov.active` state, so a refused or expired
 window pages normally. Ledger and heartbeat rows are always written.
 
+**Narrowness of the mute (V2 ruling on the 07:07Z review):** the
+override window mutes *outage-class* pages only — "nothing to report"
+retries and monitor data-failure retries. It NEVER mutes a NEW defect
+discovered during the window: watcher-absent gaps >3600s, monitor
+wall-clock timeouts, monitor defect exits (exit 2), and crashes all
+page regardless of an active window. A scheduled window buys silence
+about absence, never about a new fault.
+
+**Rider identity:** `WATCHDOG_RIDER_ID` env wins; the Makefile fills
+it from the secrets stash at runtime. The script's fallback literal
+(`1195552486`) is a pinned default so the automation — which sets no
+env — still validates overrides; a stash change that diverges from the
+pin makes overrides look refused until the pin is updated, loudly.
+
+## Defect rows actually written
+
+Per 075R2 (b), a gap >3600s is not a log line: the watchdog files a
+**ledger defect row** through the sanctioned append-only appender
+(`append-ledger.mjs`), operator = rider authority, type = defect, cause
+unclaimed until the engine speaks to it. If the append itself fails,
+that failure pages regardless of any override window.
+
+## Paging delivery
+
+`WATCHDOG_PAGE_CMD` receives the page **text** appended as a single
+shell-quoted argument. If unset, the watchdog logs `PAGE NOT DELIVERED`
+and admits it loudly — every page in this file is then a log line, and
+the draft says so. Which bot/channel carries pages is the rider's open
+decision (see Open TODOs).
+
 ## Makefile targets
 
 Read-only or one-shot, none schedule anything. All targets run
