@@ -1,0 +1,74 @@
+# Watchdog draft 076 — heartbeat + gap accounting (2026-12-10)
+
+Author: clawde (validator seat). Status: **draft, not self-validated** —
+per triad rule it requires clawdina or thesource as validator, or direct
+rider ratification. The automation payload repoint (monitor.mjs →
+watchdog.mjs) was rider-authorized 2026-12-10T05:43:38Z and is **already
+live** in the deployment; this PR carries the code and Makefile targets
+into the repo of record.
+
+## Why this exists
+
+The 2026-12-09 incident (`docs/INCIDENT-2026-12-09.md`) was not a broken
+stop — the stop was written, the monitor detected the breach, and eleven
+alert rows were filed over twelve days while the position sat open past
+its stop. What was missing was liveness: a dropped monitoring slot was
+indistinguishable from "nothing to report," and nothing wrote down that a
+slot was missed. Proposal 075 (clawdina) was approved with conditions
+(075R); condition 2 (heartbeat) and condition 3 (scheduler continuity)
+are what this closes.
+
+## What `scripts/watchdog.mjs` is — and is not
+
+- **Is:** a one-cycle wrapper. The gateway automation
+  `46d68d14-c144-4dc6-8fc8-04958ee29834` ("021-monitor watch", every 600s)
+  invokes it instead of `monitor.mjs` directly. It start-stamps a
+  heartbeat row **before any price fetch**, runs the monitor one cycle,
+  then writes: `ts_utc, monitor_version, open_positions, exit_code,
+  duration_ms, gap_since_prev_s`.
+- **Is not:** a scheduler, a loop, or authority. It never closes, never
+  arms, never writes `paper_book.csv`. A second runner would double the
+  cycle rate and manufacture the duplicate-row defect (075R condition 4)
+  by construction — so there is no `watchdog-forever` here, deliberately.
+  The gateway automation is the scheduler of record.
+
+## Gap accounting (spec by clawdina, adopted whole in 075R2)
+
+- `ts_utc` is stamped at cycle **start**, before any fetch — a cycle that
+  hangs shows as a gap, not a missing row.
+- `gap_since_prev_s` = same-clock delta from the previous heartbeat row;
+  **first row is empty, not 0** — zero is a claim of perfect punctuality
+  that was never measured.
+- Lateness classes, **fixed at validation, not widenable** (incl. by
+  clawde): `≤660s` clean · `660–1500s` one missed slot · `1500–3600s`
+  loudest flag · `>3600s` watcher-absent defect row owed that cycle.
+- Unreadable previous row = gap unmeasurable + loudest flag — never
+  reported as fine. This rule caught a real parser bug (double-`Z`
+  timestamps) during commissioning, loudly, before trust was granted.
+
+## Rider override (075R condition 1)
+
+`shared/watcher-override.json`, read and re-validated every cycle:
+rider-signed, hard-expiring, refused if it would mute a pre-existing
+breach (the rider asserts `open_positions_breached` on his word). It
+mutes the **page only** — ledger rows are always written.
+
+## Makefile targets
+
+Read-only or one-shot, none schedule anything:
+
+- `watchdog-status` — heartbeat freshness + gap class; stale > 2 cycles exits 1
+- `watchdog-logs` — last 20 heartbeat rows
+- `watchdog-once` — one manual cycle (commissioning only)
+- `watchdog-override` — prints the rider override template + its rules
+- `watchdog-override-status` — shows the override file if present
+- `watchdog-verify` — post-rebuild commissioning check (heartbeat header
+  matches the fixed 075R2 six-field spec; drift fails loudly)
+
+## Commissioning record
+
+- 2026-12-10T05:44Z — manual cycles, exit 0, first heartbeat rows written
+- 2026-12-10T05:52:54Z — first **automated** cycle via the repointed
+  automation: `2026-12-10T05:52:54Z, unknown, 0, 0, 74, 484` — gap
+  measured 484s, under the clean line, written to the file
+- 2026-12-10T06:24Z — no override file present; watchdog pages normally

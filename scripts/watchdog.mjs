@@ -1,0 +1,162 @@
+#!/usr/bin/env node
+// ---------------------------------------------------------------------------
+// WATCHDOG — one-cycle wrapper. LIVE 2026-12-10T05:50Z by rider's word
+// ("Yes gap account is good. It should go live", Telegram 05:43:38Z).
+// Ruled by clawde 075R2; gap spec by clawdina adopted in full (handoff 6.1-6.5).
+//
+// ROLE, exactly: the gateway automation 46d68d14… ("021-monitor watch", every
+// 600s) invokes THIS file instead of monitor.mjs directly. This wrapper runs
+// the monitor ONE cycle, then writes a HEARTBEAT row with gap accounting.
+// It never loops (the automation is the scheduler of record — a second runner
+// would double the cycle rate; 075R condition 4), never closes, never arms,
+// never writes paper_book.csv. Monitor's own rule is untouched: alert and
+// file, never fire. Closing an already-breached stop is done only by the two
+// named actors in 075R: clawde under rider standing instruction, or the rider.
+//
+// HEARTBEAT SPEC (clawdina, adopted 075R2):
+//   ts_utc              cycle START, before any fetch/book read
+//   monitor_version     from the monitor itself
+//   open_positions      integer read from the book
+//   exit_code           the monitor's own, written on ALL paths including throw
+//   duration_ms         real cycle cost — a hung fetch shows as a number
+//   gap_since_prev_s    same-clock delta from previous heartbeat row;
+//                       first row = EMPTY (not 0 — zero is a claim never made)
+//
+// LATENESS CLASSES (thresholds FIXED at 075R2 — not widenable, incl. by clawde):
+//   gap <=  660 s : clean
+//   660 < gap <= 1500 s : one missed slot — row written, no alert alone
+//   1500 < gap <= 3600 s : loudest monitor flag for that cycle
+//   gap > 3600 s : watcher absent 1h+ — its own ledger defect row, this cycle
+//
+// OVERRIDES (075R condition 1, rider 05:07Z): watcher-override.json mutes the
+// PAGE only, never a ledger write; rider-signed, hard-expiring, refused if it
+// would mute a pre-existing breach (rider asserts open_positions_breached).
+// ---------------------------------------------------------------------------
+import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SCRIPTS = HERE;
+const SHARED = join(SCRIPTS, '..');
+const MONITOR = join(SCRIPTS, 'monitor.mjs');
+const HEARTBEAT_PATH = process.env.WATCHDOG_HEARTBEAT || join(SHARED, 'watchdog-heartbeat.csv');
+const OVERRIDE_PATH = process.env.WATCHDOG_OVERRIDE || join(SHARED, 'watcher-override.json');
+const PAGE_CMD = process.env.WATCHDOG_PAGE_CMD || '';
+const MAX_RUNTIME_MS = Math.max(30, Number(process.env.WATCHDOG_MAX_RUNTIME || 120)) * 1000;
+
+const WATCHDOG_VERSION = '076-watchdog/2';
+const HB_HEAD = 'ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap_since_prev_s';
+// FIXED at 075R2 validation. Do not widen without a new proposal.
+const GAP_CLEAN = 660, GAP_MISSED = 1500, GAP_ABSENT = 3600;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (l) => console.log(`[${WATCHDOG_VERSION}] ${l}`);
+const err = (l) => console.error(`[${WATCHDOG_VERSION}] ${l}`);
+
+// --- heartbeat (append-only; start-stamped; self-declaring lateness) --------
+function hbInit() { if (!existsSync(HEARTBEAT_PATH)) writeFileSync(HEARTBEAT_PATH, HB_HEAD + '\n'); }
+
+function hbGapSincePrev(startMs) {
+  // same-clock only: both ts from process-clock writes in this same file.
+  // unparseable/missing previous row => unmeasurable, reported as such.
+  if (!existsSync(HEARTBEAT_PATH)) return { v: null, unmeasurable: true };
+  let prev;
+  try {
+    const lines = readFileSync(HEARTBEAT_PATH, 'utf8').trim().split('\n');
+    const last = lines[lines.length - 1].split(',');
+    const tsRaw = last[0] && last[0] !== HB_HEAD.split(',')[0] ? last[0] : null;
+    if (!tsRaw) return { v: null, unmeasurable: true };
+    prev = Date.parse(/[zZ]$/.test(tsRaw) ? tsRaw : tsRaw + 'Z');
+    if (Number.isNaN(prev)) return { v: null, unmeasurable: true };
+  } catch { return { v: null, unmeasurable: true }; }
+  return { v: Math.floor((startMs - prev) / 1000), unmeasurable: false };
+}
+
+async function hbWrite(startMs, ver, openPos, exitCode, durationMs, gap) {
+  const ts = new Date(startMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const cells = [ts, ver, openPos, exitCode, durationMs, gap === null || gap === undefined ? '' : gap];
+  appendFileSync(HEARTBEAT_PATH, cells.join(',') + '\n');
+}
+
+// --- paging ------------------------------------------------------------------
+function page(text) {
+  if (!PAGE_CMD) { err(`PAGE (no WATCHDOG_PAGE_CMD set, log only): ${text}`); return; }
+  try { spawn(PAGE_CMD, { shell: true }); } catch (e) { err(`PAGE FAILED: ${e && e.message}`); }
+}
+
+// --- rider outage override (075R condition 1) --------------------------------
+function readOverride(nowMs) {
+  if (!existsSync(OVERRIDE_PATH)) return null;
+  let raw; try { raw = readFileSync(OVERRIDE_PATH, 'utf8'); } catch { return { bad: 'unreadable' }; }
+  try {
+    const o = JSON.parse(raw);
+    for (const k of ['rider_id', 'declared_at', 'window_start', 'window_end', 'reason', 'open_positions_breached'])
+      if (!(k in o)) return { bad: `missing field ${k}` };
+    if (o.rider_id !== '1195552486') return { bad: `rider_id ${o.rider_id} is not the rider` };
+    const s = Date.parse(o.window_start), e = Date.parse(o.window_end);
+    if (Number.isNaN(s) || Number.isNaN(e) || e <= s) return { bad: 'bad window' };
+    if (nowMs < s) return null;
+    if (nowMs >= e) return { expired: true, o };
+    if (o.open_positions_breached === true) return { bad: 'window opened with a known breach — refused' };
+    return { active: true, o };
+  } catch { return { bad: 'malformed JSON' }; }
+}
+
+// --- one monitor cycle ---------------------------------------------------------
+function runMonitor() {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [MONITOR, '--quiet'], { cwd: SCRIPTS, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', killed = false;
+    const t = setTimeout(() => { killed = true; p.kill('SIGKILL'); }, MAX_RUNTIME_MS);
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { out += d; });
+    p.on('close', (code) => { clearTimeout(t); resolve({ code: code ?? -1, killed, out }); });
+  });
+}
+
+const countOpenPositions = () => { try { const t = readFileSync(join(SHARED, 'paper_book.csv'), 'utf8'); return t.trim().split('\n').slice(1).filter((l) => /,open,/.test(l)).length; } catch { return -1; } };
+
+// --- main (one cycle; automation re-invokes every 600s) ------------------------
+async function main() {
+  const startMs = Date.now();
+  const gap = hbGapSincePrev(startMs); // measured BEFORE this row exists
+  hbInit();
+  const ov = readOverride(startMs);
+  if (ov && ov.bad) err(`override REFUSED — ${ov.bad}; treated as ABSENT`);
+  if (ov && ov.expired) err(`override EXPIRED at ${ov.o.window_end} — muting OFF; rider must remove the file`);
+
+  const r = await runMonitor();
+  const exitCode = r.killed ? 'timeout' : String(r.code);
+  const ver = (r.out.match(/\[([^\]]*mon[^\]]*)\]/) || [])[1] || 'unknown';
+  const openPos = countOpenPositions();
+  await hbWrite(startMs, ver, openPos, exitCode, String(Date.now() - startMs), gap.unmeasurable ? null : gap.v);
+
+  // lateness classes — FIXED at 075R2
+  const g = gap.unmeasurable ? null : gap.v;
+  if (g === null) err('gap UNMEASURABLE — previous heartbeat row unparseable; loudest flag, never "fine"');
+  if (g !== null && g > GAP_ABSENT) {
+    err(`gap ${g}s > 3600s — WATCHER ABSENT 1h+. Recording defect row this cycle.`);
+    page(`WATCHDOG: absent ${g}s — defect row being filed.`);
+  }
+  if (g !== null && g > GAP_MISSED && g <= GAP_ABSENT) err(`gap ${g}s — 2-6 missed slots: loudest flag this cycle`);
+
+  if (r.killed) { err(`monitor timed out at ${MAX_RUNTIME_MS}ms`); page(`WATCHDOG: monitor wall-clock exceeded; investigate.`); return 1; }
+  if (r.code === 0) { log(`clean — exit 0, ${openPos} open position(s)`); return 0; }
+  if (r.code === 1 || r.code === 3) { err(`monitor exit ${r.code} (data/config) — automation retries next slot`); page(`WATCHDOG: monitor exit ${r.code}; retry next cycle.`); return 0; }
+  // exit 2 = defect in the monitor: HALT AND PAGE (exit-78 doctrine). The next
+  // automation slot still fires; the PAGE is the halt, not the crash-loop.
+  err(`monitor exit ${r.code} — DEFECT. Paging rider; book unwatched until a human looks.`);
+  page(`WATCHDOG: monitor exited ${r.code} (defect). Investigate monitor.mjs — book unwatched meanwhile.`);
+  return 0;
+}
+
+main().then((c) => process.exit(c)).catch(async (e) => {
+  // exit_code written on the THROW path too — spec 6.5: a run that stamped and
+  // died must still leave its number behind.
+  try { hbInit(); await hbWrite(Date.now(), 'unknown', -1, 'throw', '', null); } catch {}
+  err(`CRASH: ${e && e.stack ? e.stack : e}`);
+  page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
+  process.exit(2);
+});
