@@ -572,9 +572,13 @@ watchdog-logs:
 		-e WD_HB='$(WATCHDOG_HEARTBEAT)' \
 		$(CONTAINER_NAME) sh -c 'tail -n 21 "$$WD_HB" | head -20'
 	@echo ""
-	@echo "  Container stdout (watchdog/monitor lines):"
+	@echo "  Container stdout (watchdog/monitor lines) — NOTE: the watchdog is"
+	@echo "  spawned by the gateway AUTOMATION, not the main container process,"
+	@echo "  so its output does NOT reliably land in compose logs. The heartbeat"
+	@echo "  file is the source of truth; this grep is best-effort only."
 	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) logs --tail=100 $(CONTAINER_NAME) \
-		| grep -E '076-watchdog|TRIAD-|PAGE' || echo "   (no watchdog lines yet)"
+		| grep -E '076-watchdog|TRIAD-|PAGE' \
+		|| echo "   (no lines in compose logs — NOT evidence nothing happened; check the heartbeat file above)"
 
 watchdog-verify:
 	@echo "🦴 Watchdog commissioning check:"
@@ -600,6 +604,9 @@ watchdog-once:
 	@echo "🦴 One watchdog cycle (commissioning — the automation is the scheduler of record):"
 	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
 	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		-e WATCHDOG_PAGE_CMD='$(WATCHDOG_PAGE_CMD)' \
+		-e WATCHDOG_MAX_RUNTIME='$(WATCHDOG_MAX_RUNTIME)' \
+		-e WATCHDOG_OVERRIDE='$(WATCHDOG_OVERRIDE)' \
 		$(CONTAINER_NAME) node '$(WATCHDOG_SCRIPT)' --once
 
 watchdog-override:
@@ -629,7 +636,8 @@ watchdog-override:
 	@echo "  - hard-expires at window_end (a dead file pages every cycle until removed)"
 	@echo "  - CANNOT mute an alert on a position breached before the window —"
 	@echo "    a false open_positions_breached assertion is yours on the record (rule 072)"
-	@echo "  - mutes the PAGE only; ledger rows are always written"
+	@echo "  - mutes the PAGE only (now enforced: page() is gated on ov.active);"
+	@echo "    ledger + heartbeat rows are always written"
 
 watchdog-override-status:
 	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
@@ -708,64 +716,6 @@ wipe: pre-wipe-backup
 # =============================================================================
 # MONITORING & DEBUGGING
 # =============================================================================
-
-# ---- Watchdog (076 draft) — liveness, heartbeat, rider override ------------
-
-watchdog-status:
-	@echo "🦴 Watchdog heartbeat:"
-	@test -f "$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv" \
-		|| { echo "❌ no heartbeat file — has the automation ever fired?"; exit 1; }
-	@tail -n +2 "$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv" | tail -1 \
-		| awk -F, '{ gap=$$6; cls="clean"; if (gap>3600) cls="ABSENT>1h — DEFECT ROW DUE"; else if (gap>1500) cls="2-6 missed slots — loudest flag"; else if (gap>660) cls="ONE MISSED SLOT"; else if (gap=="") cls="(first row)"; printf "  last: %s | %s | exit %s | %s open | %sms | gap %ss\n", $$1, $$2, $$4, $$3, $$5, gap; print "  class: " cls }'
-	@tail -n +2 "$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv" | tail -1 \
-		| awk -F, '{ print $$1 }' | while read ts; do \
-			age=$$(( $$(date -u +%s) - $$(date -u -d "$$ts" +%s) )); \
-			if [ $$age -gt 1200 ]; then echo "  ❌ STALE — last cycle $$(( age / 60 ))min old. Silence is a defect."; exit 1; \
-			else echo "  ✓ fresh ($$(( age / 60 ))min old)"; fi; done
-
-watchdog-logs:
-	@echo "🦴 Watchdog heartbeat history (last 20):"
-	@test -f "$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv" || { echo "❌ no heartbeat file"; exit 1; }
-	@tail -n +2 "$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv" | tail -20 \
-		| awk -F, '{ printf "  %s | %s | exit %s | %s open | %sms | gap %ss\n", $$1, $$2, $$4, $$3, $$5, $$6 }'
-	@echo "  (gap>660s = missed slot; >1500s = loudest flag; >3600s = defect row owed)"
-
-watchdog-once:
-	@cd $(OPENCLAW_STATE_DIR) && WATCHDOG_PAGE_CMD='$(WATCHDOG_PAGE_CMD)' \
-		WATCHDOG_MAX_RUNTIME=$(WATCHDOG_MAX_RUNTIME) \
-		node shared/scripts/watchdog.mjs
-
-watchdog-override:
-	@echo "📋 Rider override template — fill the three <fields>, save as:"
-	@echo "   $(OPENCLAW_STATE_DIR)/watcher-override.json   BEFORE the window opens."
-	@echo "{"
-	@echo '  "rider_id": "1195552486",'
-	@echo '  "declared_at": "<ISO ts when you declare it>",'
-	@echo '  "window_start": "<ISO>",'
-	@echo '  "window_end": "<ISO>",'
-	@echo '  "reason": "<scheduled outage: what and why>",'
-	@echo '  "open_positions_breached": false'
-	@echo "}"
-	@echo ""
-	@echo "Rules (rider directive 05:07Z, ratified 075R):"
-	@echo "  - journal it in the council record BEFORE the window starts"
-	@echo "  - hard-expires at window_end (a dead file is a loud defect, not a convenience)"
-	@echo "  - CANNOT mute an alert on a position already breached before the window —"
-	@echo "    assert open_positions_breached honestly; a false assertion is yours on the record"
-	@echo "  - mutes the PAGE only; ledger rows are always written"
-
-watchdog-override-status:
-	@test -f "$(OPENCLAW_STATE_DIR)/watcher-override.json" \
-		&& cat "$(OPENCLAW_STATE_DIR)/watcher-override.json" \
-		|| echo "ℹ no override file — watchdog pages normally"
-
-watchdog-verify:
-	@echo "🦴 Watchdog commissioning check:"
-	@test -f "$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv" \
-		&& echo "  ✓ heartbeat file present" \
-		|| echo "  ✗ heartbeat file missing"
-	@node -e 'const fs=require("fs");const p="$(OPENCLAW_STATE_DIR)/watchdog-heartbeat.csv";if(fs.existsSync(p)){const h=fs.readFileSync(p,"utf8").trim().split("\n")[0];const need="ts_utc,monitor_version,open_positions,exit_code,duration_ms,gap_since_prev_s";if(h===need){console.log("  ✓ header matches 075R2 spec (six fields)")}else{console.log("  ✗ HEADER DRIFT: expected ["+need+"] got ["+h+"]");process.exit(1)}}' || true
-	@echo "  (run 'make watchdog-once' for a live cycle, then 'make watchdog-status')"
 
 logs:
 	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }

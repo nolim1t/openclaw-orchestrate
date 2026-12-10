@@ -118,7 +118,8 @@ function runMonitor() {
 
 const countOpenPositions = () => { try { const t = readFileSync(join(SHARED, 'paper_book.csv'), 'utf8'); return t.trim().split('\n').slice(1).filter((l) => /,open,/.test(l)).length; } catch { return -1; } };
 
-// --- main (one cycle; automation re-invokes every 600s) ------------------------
+// --- main (one cycle; --once accepted for the Makefile contract; the
+// automation re-invokes every 600s regardless) -----------------------------------
 async function main() {
   const startMs = Date.now();
   const gap = hbGapSincePrev(startMs); // measured BEFORE this row exists
@@ -126,6 +127,11 @@ async function main() {
   const ov = readOverride(startMs);
   if (ov && ov.bad) err(`override REFUSED — ${ov.bad}; treated as ABSENT`);
   if (ov && ov.expired) err(`override EXPIRED at ${ov.o.window_end} — muting OFF; rider must remove the file`);
+  // P3 fix: ov.active is now CONSUMED — page() is gated on it. An active,
+  // valid, unexpired window mutes the PAGE (never ledger writes, never
+  // heartbeat rows). Refused/expired/absent windows page normally.
+  if (ov && ov.active) err(`override ACTIVE (${ov.o.window_start}→${ov.o.window_end}) — pages muted; ledger + heartbeat still written; rider owns unwatched risk`);
+  const pageMuted = Boolean(ov && ov.active);
 
   const r = await runMonitor();
   const exitCode = r.killed ? 'timeout' : String(r.code);
@@ -138,17 +144,17 @@ async function main() {
   if (g === null) err('gap UNMEASURABLE — previous heartbeat row unparseable; loudest flag, never "fine"');
   if (g !== null && g > GAP_ABSENT) {
     err(`gap ${g}s > 3600s — WATCHER ABSENT 1h+. Recording defect row this cycle.`);
-    page(`WATCHDOG: absent ${g}s — defect row being filed.`);
+    if (!pageMuted) page(`WATCHDOG: absent ${g}s — defect row being filed.`);
   }
   if (g !== null && g > GAP_MISSED && g <= GAP_ABSENT) err(`gap ${g}s — 2-6 missed slots: loudest flag this cycle`);
 
-  if (r.killed) { err(`monitor timed out at ${MAX_RUNTIME_MS}ms`); page(`WATCHDOG: monitor wall-clock exceeded; investigate.`); return 1; }
+  if (r.killed) { err(`monitor timed out at ${MAX_RUNTIME_MS}ms`); if (!pageMuted) page(`WATCHDOG: monitor wall-clock exceeded; investigate.`); return 1; }
   if (r.code === 0) { log(`clean — exit 0, ${openPos} open position(s)`); return 0; }
-  if (r.code === 1 || r.code === 3) { err(`monitor exit ${r.code} (data/config) — automation retries next slot`); page(`WATCHDOG: monitor exit ${r.code}; retry next cycle.`); return 0; }
+  if (r.code === 1 || r.code === 3) { err(`monitor exit ${r.code} (data/config) — automation retries next slot`); if (!pageMuted) page(`WATCHDOG: monitor exit ${r.code}; retry next cycle.`); return 0; }
   // exit 2 = defect in the monitor: HALT AND PAGE (exit-78 doctrine). The next
   // automation slot still fires; the PAGE is the halt, not the crash-loop.
   err(`monitor exit ${r.code} — DEFECT. Paging rider; book unwatched until a human looks.`);
-  page(`WATCHDOG: monitor exited ${r.code} (defect). Investigate monitor.mjs — book unwatched meanwhile.`);
+  if (!pageMuted) page(`WATCHDOG: monitor exited ${r.code} (defect). Investigate monitor.mjs — book unwatched meanwhile.`);
   return 0;
 }
 
@@ -157,6 +163,7 @@ main().then((c) => process.exit(c)).catch(async (e) => {
   // died must still leave its number behind.
   try { hbInit(); await hbWrite(Date.now(), 'unknown', -1, 'throw', '', null); } catch {}
   err(`CRASH: ${e && e.stack ? e.stack : e}`);
-  page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
+  const ov2 = readOverride(Date.now()); // re-read on the throw path; a window that went active mid-cycle mutes this page
+  if (!(ov2 && ov2.active)) page(`WATCHDOG CRASHED: ${e && e.message}. Book unwatched until a human looks.`);
   process.exit(2);
 });

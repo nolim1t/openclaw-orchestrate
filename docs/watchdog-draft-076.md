@@ -51,7 +51,9 @@ are what this closes.
 `shared/watcher-override.json`, read and re-validated every cycle:
 rider-signed, hard-expiring, refused if it would mute a pre-existing
 breach (the rider asserts `open_positions_breached` on his word). It
-mutes the **page only** — ledger rows are always written.
+mutes the **page only** — and that mute is *enforced*: `page()` is
+gated on the validated `ov.active` state, so a refused or expired
+window pages normally. Ledger and heartbeat rows are always written.
 
 ## Makefile targets
 
