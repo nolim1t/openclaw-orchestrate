@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 #
-# Makefile for OpenClaw Triad Orchestration (v3.3 — volume lifecycle + bind-ready)
+# Makefile for OpenClaw Triad Orchestration (v3.4 — watchdog integration)
 # Place this in ~/openclaw-orchestrate/Makefile
 #
+# v3.4 (vs v3.3): WATCHDOG TARGETS integrated from clawde proposal 076b, with
+#   corrections: (1) all watchdog operations run in-container via compose exec
+#   (heartbeat/scripts live in the openclaw-state volume — host paths from
+#   the draft don't exist); (2) heartbeat schema locked to watchdog.mjs's own
+#   7-field header, drift rejected loudly; (3) staleness math in node inside
+#   the container (no GNU date on the host); (4) rider_id auto-filled at run
+#   time from the secrets stash (TELEGRAM_USER_ID) — no hardcoded IDs in the
+#   repo; (5) zero scheduling targets: the gateway automation (46d68d14) is
+#   the scheduler of record (075R condition 4); every target is a read or a
+#   one-shot.
 # v3.3 (vs v3.2): NEW `make volume-seed` + `make volume-adopt` targets (the
 #   generator/rebuild/post-boot help all reference them). Storage-mode
 #   dispatch: backup/stash/restore/repair now work in BOTH modes —
@@ -37,13 +47,19 @@
 #   make docker-up        # Start the Gateway
 #   make docker-down      # Stop containers (state preserved)
 #   make telegram         # Register the Telegram channel (once, post-boot)
-#   make clean            # Remove containers + image (state preserved)
 #   make backup           # Snapshot live state to ~/openclaw-backups/ (mode-aware)
 #   make stash            # Pull openclaw.json + .env out of live state, mirror to Proton Drive
 #   make backup-offsite   # Backup + stash + upload archive (full offsite sync)
 #   make restore          # Restore live state from the local archive + stash
 #   make restore-offsite  # Pull everything from Proton Drive and restore
-#   make repair           # Offline recover-lock + doctor (stale lease)
+#   make repair           # Offline recover-lock + doctor against the volume
+#   make watchdog-status  # Watchdog heartbeat freshness (silence is a defect)
+#   make watchdog-logs    # Heartbeat history + container watchdog lines
+#   make watchdog-verify  # Commissioning check (run after any rebuild)
+#   make watchdog-once    # One commissioning cycle (automation stays the runner)
+#   make watchdog-override # Print the rider override template (rider_id auto-filled)
+#   make watchdog-override-status # Show the active/absent override file
+#   make clean            # Remove containers + image (state preserved)
 #   make wipe             # DANGER: remove ALL state (typed confirmation)
 #   make logs             # Follow Gateway logs live
 #   make logs-system      # Last 100 log lines
@@ -58,7 +74,9 @@ SHELL := /bin/bash
 		restore-bind restore-offsite stash stash-volume stash-bind _restore-confirm \
 		_restore-confirm-bind secrets-save secrets-restore setup docker-build docker-up \
 		docker-down telegram clean pre-wipe-backup wipe logs logs-system shell status \
-		agents repair volume-seed volume-adopt help
+		agents repair volume-seed volume-adopt \
+		watchdog-status watchdog-logs watchdog-verify watchdog-once \
+		watchdog-override watchdog-override-status help
 
 # =============================================================================
 # CONFIGURATION (override via environment or .env file)
@@ -129,6 +147,24 @@ SECRETS_EXAMPLE ?= $(ENV_DIR)/.env.example
 CONTAINER_NAME ?= openclaw-triad
 
 DOCKER_ENABLE ?= true
+
+# ---- Watchdog (v3.4 — from clawde 076b, corrected for volume state) ----------
+# CONTAINER-internal paths: state lives in the openclaw-state volume; these
+# targets never touch host files. All knob passing goes through compose
+# exec -e, evaluated at recipe runtime.
+WATCHDOG_SCRIPT ?= /home/openclaw/.openclaw/workspace-triad/shared/scripts/watchdog.mjs
+WATCHDOG_HEARTBEAT ?= /home/openclaw/.openclaw/workspace-triad/shared/watchdog-heartbeat.csv
+WATCHDOG_OVERRIDE ?= /home/openclaw/.openclaw/workspace-triad/shared/watcher-override.json
+# Heartbeat older than this many minutes = defect row due (075R cond 2).
+# Default = 2x the 10-min cycle.
+WATCHDOG_STALE_MIN ?= 20
+
+# Rider identity for override windows (075R cond 1). Read at run time from
+# the secrets stash (authoritative — survives wipes and rebuilds), falling
+# back to the live .env. NEVER hardcoded, never committed to this repo.
+RIDER_ID ?= $(shell RIDER_ID_VALUE=$$(grep -m1 -E '^TELEGRAM_USER_ID=' "$(SECRETS_STASH)" 2>/dev/null | cut -d= -f2); \
+	if [ -z "$$RIDER_ID_VALUE" ]; then RIDER_ID_VALUE=$$(grep -m1 -E '^TELEGRAM_USER_ID=' "$(ENV_FILE)" 2>/dev/null | cut -d= -f2); fi; \
+	echo "$$RIDER_ID_VALUE")
 
 # ---- Storage-mode dispatch (v3.3) --------------------------------------------
 # backup / stash / restore route to the right implementation per platform;
@@ -491,6 +527,115 @@ repair:
 	@echo "     make repair FINGERPRINT=<the-printed-hash>"
 
 # =============================================================================
+# WATCHDOG (v3.4 — from clawde 076b, corrected)
+#
+# The gateway automation (46d68d14) is the SCHEDULER OF RECORD. Nothing here
+# schedules — that would double the cycle rate and manufacture duplicate
+# alert rows (075R condition 4). Every target is a READ or a ONE-SHOT.
+# All operations run in-container: heartbeat, scripts, and overrides live in
+# the openclaw-state volume, unreachable from the host by path.
+#
+#   make watchdog-status          Heartbeat freshness (silence = defect)
+#   make watchdog-logs            Heartbeat history + container stdout lines
+#   make watchdog-verify          Commissioning check (post-rebuild)
+#   make watchdog-once            One commissioning cycle
+#   make watchdog-override       Rider override template (rider_id auto-filled)
+#   make watchdog-override-status Active/absent override file
+# =============================================================================
+
+watchdog-status:
+	@echo "🦴 Watchdog heartbeat:"
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
+	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		-e WD_HB='$(WATCHDOG_HEARTBEAT)' -e WD_STALE='$(WATCHDOG_STALE_MIN)' \
+		$(CONTAINER_NAME) node -e '\
+			const fs=require("fs"); \
+			const p=process.env.WD_HB; \
+			if(!fs.existsSync(p)){console.log("❌ no heartbeat file at "+p+" — has the automation ever fired?");process.exit(1);} \
+			const L=fs.readFileSync(p,"utf8").trim().split("\n"); \
+			const exp="timestamp_utc,cycle,monitor_exit,alerts,unmarked,muted,note"; \
+			if(L[0]!==exp){console.log("✗ HEADER DRIFT — expected ["+exp+"] got ["+L[0]+"]");process.exit(1);} \
+			const last=L[L.length-1].split(","); \
+			const ageMin=(Date.now()-Date.parse(last[0]))/60000; \
+			console.log("  last : "+L[L.length-1]); \
+			console.log("  age  : "+ageMin.toFixed(1)+"min | exit "+last[2]+" | alerts "+last[3]+" | unmarked "+last[4]+" | muted "+last[5]+" | "+last[6]); \
+			if(ageMin>Number(process.env.WD_STALE)){console.log("❌ STALE — silence is a defect (075R cond 2)");process.exit(1);} \
+			console.log("  ✓ fresh");'
+
+watchdog-logs:
+	@echo "🦴 Watchdog heartbeat history (last 20 cycles):"
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
+	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		-e WD_HB='$(WATCHDOG_HEARTBEAT)' \
+		$(CONTAINER_NAME) sh -c 'tail -n 21 "$$WD_HB" | head -20'
+	@echo ""
+	@echo "  Container stdout (watchdog/monitor lines):"
+	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) logs --tail=100 $(CONTAINER_NAME) \
+		| grep -E '076-watchdog|TRIAD-|PAGE' || echo "   (no watchdog lines yet)"
+
+watchdog-verify:
+	@echo "🦴 Watchdog commissioning check:"
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
+	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		-e WD_SC='$(WATCHDOG_SCRIPT)' -e WD_HB='$(WATCHDOG_HEARTBEAT)' -e WD_OV='$(WATCHDOG_OVERRIDE)' \
+		$(CONTAINER_NAME) node -e '\
+			const fs=require("fs"); \
+			let ok=true; \
+			if(fs.existsSync(process.env.WD_SC)){console.log("  ✓ watchdog.mjs present in volume");} \
+			else{console.log("  ✗ watchdog.mjs MISSING at "+process.env.WD_SC);ok=false;} \
+			if(fs.existsSync(process.env.WD_HB)){ \
+				const h=fs.readFileSync(process.env.WD_HB,"utf8").split("\n")[0]; \
+				const exp="timestamp_utc,cycle,monitor_exit,alerts,unmarked,muted,note"; \
+				if(h===exp){console.log("  ✓ heartbeat file present, header matches watchdog.mjs (7 fields)");} \
+				else{console.log("  ✗ HEADER DRIFT: expected ["+exp+"] got ["+h+"]");ok=false;} \
+			} else {console.log("  ✗ heartbeat file missing — run a cycle first: make watchdog-once");ok=false;} \
+			if(fs.existsSync(process.env.WD_OV)){console.log("  ⚠ override file present — check watchdog-override-status");} \
+			else{console.log("  ✓ no override file — watchdog pages normally");} \
+			process.exit(ok?0:1);'
+
+watchdog-once:
+	@echo "🦴 One watchdog cycle (commissioning — the automation is the scheduler of record):"
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
+	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		$(CONTAINER_NAME) node '$(WATCHDOG_SCRIPT)' --once
+
+watchdog-override:
+	@echo "📋 Rider override template — fill the <fields>, journal it in the council"
+	@echo "   record, and save as shared/watcher-override.json BEFORE the window opens:"
+	@if [ -n "$(RIDER_ID)" ]; then \
+		echo "   (rider_id auto-filled from $(SECRETS_STASH): TELEGRAM_USER_ID)"; \
+	else \
+		echo "   ⚠ RIDER_ID not found in $(SECRETS_STASH) or $(ENV_FILE) — set TELEGRAM_USER_ID= there,"; \
+		echo "     or pass RIDER_ID=<id> explicitly. Template left as <rider_id>."; \
+	fi
+	@echo '{'
+	@if [ -n "$(RIDER_ID)" ]; then \
+		echo "  \"rider_id\": \"$(RIDER_ID)\","; \
+	else \
+		echo '  "rider_id": "<rider_id>",'; \
+	fi
+	@echo '  "declared_at": "<ISO ts when you declare it>",'
+	@echo '  "window_start": "<ISO>",'
+	@echo '  "window_end": "<ISO>",'
+	@echo '  "reason": "<scheduled outage: what and why>",'
+	@echo '  "open_positions_breached": false'
+	@echo '}'
+	@echo ""
+	@echo "Rules (rider directive 05:07Z, ratified 075R):"
+	@echo "  - journal it in the council record BEFORE the window starts"
+	@echo "  - hard-expires at window_end (a dead file pages every cycle until removed)"
+	@echo "  - CANNOT mute an alert on a position breached before the window —"
+	@echo "    a false open_positions_breached assertion is yours on the record (rule 072)"
+	@echo "  - mutes the PAGE only; ledger rows are always written"
+
+watchdog-override-status:
+	@test -f "$(COMPOSE_FILE)" || { echo "❌ No docker-compose.yml found"; exit 1; }
+	@cd $(OPENCLAW_STATE_DIR) && docker compose --env-file $(COMPOSE_ENV) exec -T \
+		-e WD_OV='$(WATCHDOG_OVERRIDE)' \
+		$(CONTAINER_NAME) sh -c 'cat "$$WD_OV" 2>/dev/null \
+			|| echo "ℹ no override file — watchdog pages normally"'
+
+# =============================================================================
 # DEPLOYMENT
 # =============================================================================
 
@@ -700,6 +845,12 @@ help:
 	@echo "  make restore          Restore live state from the local archive"
 	@echo "  make restore-offsite  Download from Proton Drive and restore"
 	@echo "  make repair           Offline recover-lock + doctor (stale lease)"
+	@echo "  make watchdog-status  Watchdog heartbeat freshness (silence = defect)"
+	@echo "  make watchdog-logs    Heartbeat history + watchdog stdout"
+	@echo "  make watchdog-verify  Commissioning check (run after any rebuild)"
+	@echo "  make watchdog-once    One commissioning cycle (automation stays the runner)"
+	@echo "  make watchdog-override  Rider override template (rider_id auto-filled)"
+	@echo "  make watchdog-override-status  Show the active/absent override"
 	@echo "  make wipe             DANGER: remove ALL state (confirm required)"
 	@echo "  make logs             Follow gateway logs"
 	@echo "  make logs-system      Last 100 lines of logs"
@@ -714,6 +865,9 @@ help:
 	@echo "  VOL_UID / VOL_GID     (default 501/20 — must match APP_UID/APP_GID in docker.env)"
 	@echo "  OPENCLAW_REPAIR_VERSION (default 2026.11.8)"
 	@echo "  FINGERPRINT=<hash>    (for 'make repair' lease confirmation)"
+	@echo "  WATCHDOG_SCRIPT / WATCHDOG_HEARTBEAT / WATCHDOG_OVERRIDE (container paths)"
+	@echo "  WATCHDOG_STALE_MIN    (default 20 — heartbeat older than this = defect)"
+	@echo "  RIDER_ID=<id>         (override; default: TELEGRAM_USER_ID from secrets stash)"
 	@echo ""
 	@echo "Workflow:"
 	@echo "  1. make init"
@@ -726,4 +880,5 @@ help:
 	@echo "  6. (volume mode, fresh install only) make volume-seed"
 	@echo "  7. make docker-up"
 	@echo "  8. make telegram        # once, after first successful boot"
+	@echo "  9. make watchdog-verify && make watchdog-once   # commission the watchdog"
 	@echo ""
