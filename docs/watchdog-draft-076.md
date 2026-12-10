@@ -45,6 +45,11 @@ are what this closes.
 - Unreadable previous row = gap unmeasurable + loudest flag — never
   reported as fine. This rule caught a real parser bug (double-`Z`
   timestamps) during commissioning, loudly, before trust was granted.
+- The gap-read + row-write pair is one critical section under a lockfile.
+  The held flag mirrors the **acquisition result**, not the attempt: if the
+  lock is held by a concurrent runner, the cycle says `heartbeat lock busy`
+  (the duplicate-runner signal) and never touches, nor unlinks, the other
+  process's lock.
 
 ## Rider override (075R condition 1)
 
@@ -83,10 +88,21 @@ that failure pages regardless of any override window.
 shell-quoted argument; the spawn is awaited (close event), its exit status
 is checked, and a nonzero/absent exit is a loud defect. If unset, the
 watchdog logs `PAGE NOT DELIVERED` and admits it loudly — every page in
-this file is then a log line, and the draft says so. `watchdog-once`
+this file is then a log line, and the draft says so — **and the cycle
+exits 1, not 0**: an attempted-but-undelivered page is a FAILED cycle
+(`PAGE NOT DELIVERED` sets a failure flag checked at every exit path), so
+the automation surfaces it instead of the log alone. `watchdog-once`
 exports a host env var only when it is non-empty, so an empty host value
 can no longer clobber a value set inside the container. Which bot/channel
 carries pages is the rider's open decision (see Open TODOs).
+
+## Arguments
+
+`--once` is the only flag and the contract (one cycle, one heartbeat row).
+Any other argument is **rejected**: the watchdog names the unknown flag,
+exits 2, and runs NOTHING — no cycle, no heartbeat row. A rejection that
+warns and continues is a lie about its own behavior, and this one no
+longer does that.
 ## Makefile targets
 
 Read-only or one-shot, none schedule anything. All targets run
