@@ -77,8 +77,8 @@ SHELL := /bin/bash
 		_restore-confirm-bind secrets-save secrets-restore setup docker-build docker-up \
 		docker-down telegram clean pre-wipe-backup wipe logs logs-system shell status \
 		agents repair volume-seed volume-adopt \
-		watchdog-status watchdog-logs watchdog-once watchdog-override watchdog-override-status watchdog-verify
-		watchdog-override watchdog-override-status help
+		watchdog-status watchdog-logs watchdog-once watchdog-override watchdog-override-status watchdog-verify \
+		help
 
 # =============================================================================
 # CONFIGURATION (override via environment or .env file)
