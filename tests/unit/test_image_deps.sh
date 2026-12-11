@@ -52,8 +52,19 @@ mapfile -t manifest < <(printf '%s\n' "${manifest_raw[@]}" | sort -u)
 [[ ${#manifest[@]} -gt 0 ]] || fail "derived manifest is EMPTY — derivation is broken"
 
 # --- assert each image tool exists IN THE BUILT IMAGE ---
+# `command -v` is a shell BUILTIN, not a binary: docker execs the
+# container command directly with no shell, so `docker run IMAGE
+# command -v curl` fails with exit 127 ("executable not found") even
+# when the tool is present — the exact false negative that reddened
+# every CI run since the wiring landed (2026-12-11). Run a shell IN
+# the image and let it evaluate the builtin. T4 needs no such fix:
+# `true` and `openclaw --version` are real binaries.
+#
+# Tool names are constrained ([a-zA-Z0-9_-]) by the derivation and the
+# image-promise list, so interpolation into sh -c is not an injection
+# surface; do not widen the charset without revisiting this.
 for tool in "${manifest[@]}"; do
-    if docker run --rm "$IMAGE" command -v "$tool" >/dev/null 2>&1; then
+    if docker run --rm "$IMAGE" sh -c "command -v '$tool'" >/dev/null 2>&1; then
         echo "ok: image has $tool"
     else
         fail "image is missing $tool (guarded by scripts/, absent from image)"
