@@ -24,10 +24,13 @@ else
 fi
 
 # 2. the runtime binary answers --version (functional, still keyless)
-if v="$(docker run --rm "$IMAGE" openclaw --version 2>&1)"; then
+# `if v="$(...)"; then` tests the ASSIGNMENT, which succeeds whenever the
+# substitution runs — so a runtime that exits 0 while printing NOTHING read as
+# healthy ("ok: openclaw --version -> "). Judge the OUTPUT, not just the exit.
+if v="$(docker run --rm "$IMAGE" openclaw --version 2>&1)" && [[ -n "${v//[[:space:]]/}" ]]; then
     echo "ok: openclaw --version -> $v"
 else
-    fail "openclaw --version failed inside image: $v"
+    fail "openclaw --version did not answer inside image (empty or failed): $v"
 fi
 
 echo "T4 PASS: generated image boots and the runtime answers"
