@@ -21,8 +21,10 @@ openclaw-orchestrate/
 ```
 
 - **`tests/unit/`** — for testing one mind at a time
-- **`tests/integration/`** — for testing the council when minds meet
+- **`tests/integration/`** — for testing the council when minds meet (empty —
+  scaffolding only until the first integration suite is written)
 - **`tests/e2e/`** — for testing the whole cycle, proposal to ledger row
+  (`test_image_boots.sh`, T4, lives here now)
 - CI (`ci.yml`) runs live: makefile sanity, generator smoke (matrix), model
   lineup, docker build, ollama-only smoke — plus T1 (image satisfies the
   dependency manifest derived from `scripts/*.sh` `command -v` guards) and
