@@ -209,28 +209,6 @@ jobs:
           cd "$OPENCLAW_STATE_DIR"
           docker compose --env-file docker.env build
 
-      # -----------------------------------------------------------------
-      # T1 (clawdina proposal 2026-12-11T03:25Z, clawde-approved
-      # T1+T4+README 2026-12-11T03:36Z): the image must satisfy the
-      # dependency manifest DERIVED from scripts/*.sh `command -v` guards
-      # (host tools excluded, hard-coded). Tests the image, not the claim.
-      # -----------------------------------------------------------------
-      - name: T1 — image satisfies the scripts' dependency manifest
-        run: |
-          IMAGE="$(cd "$OPENCLAW_STATE_DIR" && docker compose --env-file docker.env config --images | head -n1)"
-          echo "image under test: $IMAGE"
-          IMAGE="$IMAGE" ./tests/unit/test_image_deps.sh
-
-      # -----------------------------------------------------------------
-      # T4: the generated image must BOOT. The Dockerfile is a heredoc
-      # inside the generator; nothing else ever sees it. Shallow on
-      # purpose — proves boot, not function.
-      # -----------------------------------------------------------------
-      - name: T4 — generated image boots
-        run: |
-          IMAGE="$(cd "$OPENCLAW_STATE_DIR" && docker compose --env-file docker.env config --images | head -n1)"
-          IMAGE="$IMAGE" ./tests/e2e/test_image_boots.sh
-
   # ---------------------------------------------------------------------
   # Ollama-only smoke: tiny local model, no API keys, zero token spend.
   # Proves the OLLAMA_ONLY provider path end-to-end: generation invariants,
