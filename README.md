@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/nolim1t/openclaw-orchestrate/main/assets/banner.png" alt="OpenClaw Triad" width="480"/>
+<img src="https://raw.githubusercontent.com/nolim1t/openclaw-orchestrate/master/docs/banner.png" alt="OpenClaw Triad" width="480"/>
 
 # OpenClaw Triad 🐾
 
