@@ -68,9 +68,17 @@ function hbGapSincePrev(startMs) {
   // same-clock only: both ts from process-clock writes in this same file.
   // unparseable/missing previous row => unmeasurable, reported as such.
   if (!existsSync(HEARTBEAT_PATH)) return { v: null, unmeasurable: true };
+  // clawdina 2026-12-10T09:10Z finding (rider-flagged 2026-12-11T03:19Z):
+  // the header row is the only guaranteed content of the file — a heartbeat
+  // that reads clean and fresh forever with nothing behind it is the silent
+  // failure of the whole instrument. Treat header-only (or any unreadable
+  // state) as UNMEASURABLE, so the first real row is the first measurable
+  // one and never silently passes as healthy.
   let prev;
   try {
     const lines = readFileSync(HEARTBEAT_PATH, 'utf8').trim().split('\n');
+    if (lines.length === 0 || lines.every((l) => l.trim() === '' || l.startsWith(HB_HEAD.split(',')[0])))
+      return { v: null, unmeasurable: true };
     const last = lines[lines.length - 1].split(',');
     const tsRaw = last[0] && last[0] !== HB_HEAD.split(',')[0] ? last[0] : null;
     if (!tsRaw) return { v: null, unmeasurable: true };
@@ -130,6 +138,13 @@ async function hbCriticalSection(fn) {
 // page() now returns a promise resolved on close/error, and every caller
 // awaits it before computing the exit.
 let pageFailed = false;
+// clawdina 2026-12-10T10:25Z finding (rider-flagged 2026-12-11T03:19Z):
+// the await had no timeout. A hung pager stalls the cycle — and on the
+// crash path the throw row lands but process.exit(2) sits after the await,
+// so the loudest message in the file is the one that could hang. Race the
+// pager against a short timer, proceed on timeout, set pageFailed so the
+// exit still tells the truth.
+const PAGE_TIMEOUT_MS = 10_000;
 async function page(text) {
   // finding 1: the text is DELIVERED — appended to the command, shell-quoted.
   // An unset WATCHDOG_PAGE_CMD logs-and-admits loudly (this is the open
@@ -140,9 +155,14 @@ async function page(text) {
   // the page is logged as NOT DELIVERED — never silently lost.
   try {
     const p = spawn(`${PAGE_CMD} ${shq(text)}`, { shell: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let settled = false;
     await new Promise((resolve) => {
+      const t = setTimeout(() => { if (!settled) { settled = true; err(`PAGE NOT DELIVERED (pager timeout ${PAGE_TIMEOUT_MS}ms — hung pager): ${text}`); pageFailed = true; p.kill('SIGKILL'); resolve(); } }, PAGE_TIMEOUT_MS);
       p.on('close', (code, sig) => { if (code !== 0) { err(`PAGE COMMAND FAILED (exit ${code ?? 'signal ' + sig}) — page text was: ${text}`); pageFailed = true; } resolve(); });
       p.on('error', (e) => { err(`PAGE NOT DELIVERED (spawn error: ${e && e.message}) — page text was: ${text}`); pageFailed = true; resolve(); });
+      const done = () => { settled = true; clearTimeout(t); };
+      p.on('close', () => done());
+      p.on('error', () => done());
     });
   } catch (e) { err(`PAGE NOT DELIVERED (${e && e.message}) — page text was: ${text}`); pageFailed = true; }
 }
