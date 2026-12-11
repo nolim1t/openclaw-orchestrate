@@ -829,9 +829,11 @@ ARG OPENCLAW_VERSION=latest
 ENV DEBIAN_FRONTEND=noninteractive
 ENV OPENCLAW_STATE_DIR=${CONTAINER_STATE_DIR}
 
-# Runtime deps: git for workspaces, python3 for plugin tooling.
+# Runtime deps: git for workspaces, python3 for plugin tooling,
+# curl for fetch operations (rebuild-openclaw.sh fetch_pinned,
+# smoke-agent-loop.sh health checks, and general pagers/tools).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates python3 python3-pip \
+    && apt-get install -y --no-install-recommends git ca-certificates python3 python3-pip curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Host-matched uid/gid. macOS primary GID is 20 (staff), which collides
