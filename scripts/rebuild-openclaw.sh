@@ -68,7 +68,7 @@ MAKEFILE_PATH="${ORCHESTRATE_DIR}/Makefile"
 # --- Pinned recipe fetching -------------------------------------------------
 # Rider directive 2026-12-11T03:19Z: bump the default pinned tag to v1.1.2 —
 # that is the tag the next merge will carry (PR #11 + pending fixes).
-PINNED_TAG="${OPENCLAW_PINNED_TAG:-v1.1.2}"
+PINNED_TAG="${OPENCLAW_PINNED_TAG:-v1.1.3}"
 FETCH_REPO_BASE="https://raw.githubusercontent.com/nolim1t/openclaw-orchestrate/refs/tags/${PINNED_TAG}"
 FETCH_MODE="${OPENCLAW_FETCH_MODE:-auto}"   # auto | always | never
 
