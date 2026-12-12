@@ -230,6 +230,27 @@ init:
 		echo "   ⚠  No stash and no example — 'make setup' will seed a skeleton .env"; \
 	fi
 	@chmod 600 $(ENV_FILE) 2>/dev/null || true
+	@# Volume mode (PR #13): the container reads state from the docker
+	@# volume, not the host dir — a host-only .env is invisible to it.
+	@# Copy INTO the volume ONLY when (a) STATE_STORAGE=volume, (b) the
+	@# volume exists, and (c) the volume has NO .env yet (never clobber
+	@# a live one — same refusal volume-adopt learned the hard way).
+	@# Host .env stays as the seed/staging copy either way.
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		if docker run --rm -v $(STATE_VOLUME):/s:ro alpine sh -c 'test -f /s/.env' 2>/dev/null; then \
+			echo "   ✓ Volume $(STATE_VOLUME) already has a .env — left untouched (host copy staged at $(ENV_FILE))"; \
+		else \
+			echo "   📥 Seeding .env into volume $(STATE_VOLUME) (owner $(VOL_UID):$(VOL_GID), mode 600)"; \
+			docker run --rm \
+				-v $(STATE_VOLUME):/dst \
+				-v "$$(dirname $(ENV_FILE))":/src:ro \
+				alpine sh -c 'test -f /src/.env && cp /src/.env /dst/.env && chown $(VOL_UID):$(VOL_GID) /dst/.env && chmod 600 /dst/.env' \
+				|| { echo "❌ Failed to seed .env into volume $(STATE_VOLUME)"; exit 1; }; \
+			docker run --rm -v $(STATE_VOLUME):/s:ro alpine sh -c 'test -f /s/.env' \
+				|| { echo "❌ Volume seed verification failed"; exit 1; }; \
+			echo "   ✓ Volume seeded — 'make secrets-restore' refreshes it from a stash anytime"; \
+		fi; \
+	fi
 	@echo "✓ Init complete. Edit $(ENV_FILE) then run 'make setup'"
 
 # =============================================================================
@@ -310,6 +331,25 @@ setup:
 		export OPENCLAW_STATE_DIR="$(OPENCLAW_STATE_DIR)" && \
 		$(ORCHESTRATE_DIR)/scripts/setup-openclaw-triad.sh --non-interactive \
 			$(if $(filter true,$(DOCKER_ENABLE)),--docker,)
+	@# Volume mode (PR #13): setup generates into the HOST state dir; the
+	@# container reads the docker volume. Mirror the generated scaffolding
+	@# into the volume ONLY when the volume exists — never clobber: skip
+	@# files already present (config secrets etc.), copy the missing rest,
+	@# chown to the runtime pair. First-boot route is 'make volume-seed'.
+	@# NB: targets are made RELATIVE (.${t}) — the raw ${f#/src} strip
+	@# yields an ABSOLUTE path (/a/f1 -> mkdir at container root, not
+	@# inside /dst). Caught in local simulation before this shipped.
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		echo "   📥 Mirroring generated scaffolding into volume $(STATE_VOLUME) (no-clobber)"; \
+		docker run --rm \
+			-v $(STATE_VOLUME):/dst \
+			-v $(OPENCLAW_STATE_DIR):/src:ro \
+			alpine sh -c 'cd /dst && find /src -type f | while read -r f; do t=.$${f#/src}; case "$$t" in ./.env) continue;; esac; d=$$(dirname "$$t"); [ -d "$$d" ] || mkdir -p "$$d"; [ -e "$$t" ] || cp "$$f" "$$t"; done; chown -R $(VOL_UID):$(VOL_GID) /dst' \
+			|| { echo "❌ Failed to mirror scaffolding into volume $(STATE_VOLUME)"; exit 1; }; \
+		echo "   ✓ Existing volume files untouched; missing scaffolding mirrored (owner $(VOL_UID):$(VOL_GID))"; \
+	else \
+		echo "   ℹ  Volume $(STATE_VOLUME) absent or STATE_STORAGE=$(STATE_STORAGE) — state stays on the host path"; \
+	fi
 	@echo "✓ Setup complete — re-run 'make setup' any time you change .env"
 
 # =============================================================================
