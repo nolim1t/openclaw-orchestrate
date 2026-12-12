@@ -15,6 +15,18 @@
 #   (5) zero scheduling targets: the gateway automation (46d68d14) is
 #   the scheduler of record (075R condition 4); every target is a read or a
 #   one-shot.
+# v3.5 (vs v3.4): secrets-save/secrets-restore are now storage-mode aware and
+#   prefer the Docker volume when it exists. Previously both targets read and
+#   wrote a HOST .env only (ENV_FILE = $(OPENCLAW_STATE_DIR)/.env), so on the
+#   volume-mode default (macOS) they saved from and restored to a file the
+#   gateway never reads — a stash that silently proved nothing, and a restore
+#   that landed outside the container's state. Now: if STATE_STORAGE=volume
+#   AND `docker volume inspect $(STATE_VOLUME)` succeeds, save reads .env out
+#   of the volume via a throwaway alpine container and restore writes it back
+#   with owner $(VOL_UID):$(VOL_GID) / mode 600 (matching APP_UID/APP_GID —
+#   root-owned 600 inside the volume reads as "Missing config"). If the volume
+#   is absent the targets fall back to the old bind behaviour unchanged. Missing
+#   .env in the volume is a hard error, never a silent success.
 # v3.3 (vs v3.2): NEW `make volume-seed` + `make volume-adopt` targets (the
 #   generator/rebuild/post-boot help all reference them). Storage-mode
 #   dispatch: backup/stash/restore/repair now work in BOTH modes —
@@ -223,15 +235,29 @@ init:
 # =============================================================================
 # SECRETS LIFECYCLE — local stash + Proton Drive mirror
 #
-#   make secrets-save      Copy live .env to env/.env.real-secrets + upload
-#   make secrets-restore   Restore .env from local stash (or pull from Drive)
+#   make secrets-save      Copy live .env (volume-aware) to env/.env.real-secrets + upload
+#   make secrets-restore   Restore .env (volume-aware) from local stash (or pull from Drive)
 # =============================================================================
 
 secrets-save:
 	@echo "🔐 Saving secrets..."
-	@test -f "$(ENV_FILE)" || { echo "❌ No live .env at $(ENV_FILE) to save."; exit 1; }
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		echo "   State lives in docker volume $(STATE_VOLUME) — reading .env from the volume."; \
+		docker run --rm -v $(STATE_VOLUME):/src:ro alpine sh -c 'test -f /src/.env' 2>/dev/null \
+			|| { echo "❌ Volume $(STATE_VOLUME) has no .env to save."; exit 1; }; \
+	else \
+		test -f "$(ENV_FILE)" || { echo "❌ No live .env at $(ENV_FILE) to save."; exit 1; }; \
+	fi
 	@mkdir -p "$$(dirname $(SECRETS_STASH))"
-	@cp "$(ENV_FILE)" "$(SECRETS_STASH)" && chmod 600 "$(SECRETS_STASH)"
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		docker run --rm \
+			-v $(STATE_VOLUME):/src:ro \
+			-v "$$(dirname $(SECRETS_STASH))":/dst \
+			alpine sh -c 'cp /src/.env /dst/$(notdir $(SECRETS_STASH))'; \
+	else \
+		cp "$(ENV_FILE)" "$(SECRETS_STASH)"; \
+	fi
+	@chmod 600 "$(SECRETS_STASH)"
 	@echo "   ✓ Local stash: $(SECRETS_STASH)"
 	@if [ -x "$(PROTON_DRIVE_CMD)" ]; then \
 		"$(PROTON_DRIVE_CMD)" filesystem upload -c replace \
@@ -242,7 +268,7 @@ secrets-save:
 	fi
 
 secrets-restore:
-	@echo "🔑 Restoring secrets to $(ENV_FILE)..."
+	@echo "🔑 Restoring secrets (volume: $(STATE_VOLUME), mode: $(STATE_STORAGE))..."
 	@if [ ! -f "$(SECRETS_STASH)" ]; then \
 		if [ -x "$(PROTON_DRIVE_CMD)" ]; then \
 			echo "   No local stash — pulling from Proton Drive..."; \
@@ -255,8 +281,18 @@ secrets-restore:
 			echo "❌ No local stash and no proton-drive CLI — cannot restore."; exit 1; \
 		fi; \
 	fi
-	@mkdir -p "$(OPENCLAW_STATE_DIR)"
-	@cp "$(SECRETS_STASH)" "$(ENV_FILE)" && chmod 600 "$(ENV_FILE)"
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		echo "   Writing .env into docker volume $(STATE_VOLUME)..."; \
+		docker run --rm \
+			-v $(STATE_VOLUME):/dst \
+			-v "$$(dirname $(SECRETS_STASH))":/cfg:ro \
+			alpine sh -c 'cp /cfg/$(notdir $(SECRETS_STASH)) /dst/.env && chown $(VOL_UID):$(VOL_GID) /dst/.env && chmod 600 /dst/.env'; \
+		echo "   ✓ .env restored into volume (owner $(VOL_UID):$(VOL_GID), mode 600)."; \
+	else \
+		mkdir -p "$(OPENCLAW_STATE_DIR)"; \
+		cp "$(SECRETS_STASH)" "$(ENV_FILE)" && chmod 600 "$(ENV_FILE)"; \
+		echo "   ✓ .env restored to $(ENV_FILE)."; \
+	fi
 	@echo "✓ Secrets restored."
 
 # =============================================================================
