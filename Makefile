@@ -139,6 +139,9 @@ SECRETS_STASH ?= $(ORCHESTRATE_DIR)/env/.env.real-secrets
 COMPOSE_FILE ?= $(OPENCLAW_STATE_DIR)/docker-compose.yml
 COMPOSE_ENV ?= $(OPENCLAW_STATE_DIR)/docker.env
 ENV_FILE ?= $(OPENCLAW_STATE_DIR)/.env
+# Where init records which branch fed the host .env (stash | example | none |
+# preexisting). Decides whether that .env may be seeded into the volume.
+ENV_ORIGIN ?= $(OPENCLAW_STATE_DIR)/.env.origin
 
 # Secrets lifecycle: stash survives `rm -rf ~/.openclaw` AND survives the
 # rebuild's pinned-tag fetch (only Makefile + scripts/* are fetched).
@@ -214,22 +217,59 @@ init:
 	else \
 		echo "   ✓ Setup script present"; \
 	fi
+	@rm -f "$(ENV_ORIGIN)"
 	@if [ -f "$(ENV_FILE)" ]; then \
 		echo "   ✓ .env already present (preserved)"; \
+		echo "preexisting" > "$(ENV_ORIGIN)"; \
 	elif [ -f "$(SECRETS_STASH)" ]; then \
 		cp $(SECRETS_STASH) $(ENV_FILE); \
 		chmod 600 $(ENV_FILE); \
+		echo "stash" > "$(ENV_ORIGIN)"; \
 		echo "   ✓ Seeded $(ENV_FILE) from real-secrets STASH"; \
 		echo "   ℹ  Never a bad moment: 'make secrets-save' to refresh the stash"; \
 	elif [ -f "$(SECRETS_EXAMPLE)" ]; then \
 		cp $(SECRETS_EXAMPLE) $(ENV_FILE); \
 		chmod 600 $(ENV_FILE); \
+		echo "example" > "$(ENV_ORIGIN)"; \
 		echo "   ✓ Seeded $(ENV_FILE) from EXAMPLE template"; \
 		echo "   ⚠  Keys are placeholders — fill in NANOGPT_API_KEY now"; \
 	else \
+		echo "none" > "$(ENV_ORIGIN)"; \
 		echo "   ⚠  No stash and no example — 'make setup' will seed a skeleton .env"; \
 	fi
 	@chmod 600 $(ENV_FILE) 2>/dev/null || true
+	@# Volume mode (PR #13): the container reads state from the docker
+	@# volume, not the host dir — a host-only .env is invisible to it.
+	@# Copy INTO the volume ONLY when (a) STATE_STORAGE=volume, (b) the
+	@# volume exists, (c) the volume has NO .env yet (never clobber a
+	@# live one — same refusal volume-adopt learned the hard way), and
+	@# (d) the host .env did NOT come from the example template.
+	@# Provenance lives in $(ENV_ORIGIN), written by the branch above.
+	@# Why (d): setup's mirror skips .env by design, so a placeholder
+	@# seeded here would sit in a live volume looking real while holding
+	@# no keys — and nobody would ever see an error. Rider 2026-12-12:
+	@# "seed it from the stash". Refused loudly instead.
+	@# Host .env stays as the seed/staging copy either way.
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		if docker run --rm -v $(STATE_VOLUME):/s:ro alpine sh -c 'test -f /s/.env' 2>/dev/null; then \
+			echo "   ✓ Volume $(STATE_VOLUME) already has a .env — left untouched (host copy staged at $(ENV_FILE))"; \
+		elif [ "$$(cat "$(ENV_ORIGIN)" 2>/dev/null)" = "example" ] || [ "$$(cat "$(ENV_ORIGIN)" 2>/dev/null)" = "none" ]; then \
+			echo "   ⚠  Volume $(STATE_VOLUME) left UNSEEDED — .env came from $$(cat "$(ENV_ORIGIN)" 2>/dev/null), not real keys"; \
+			echo "      The container reports a missing .env until 'make secrets-restore' runs with real keys in the stash."; \
+		else \
+			echo "   📥 Seeding .env into volume $(STATE_VOLUME) from $$(cat "$(ENV_ORIGIN)" 2>/dev/null) (owner $(VOL_UID):$(VOL_GID), mode 600)"; \
+			docker run --rm \
+				-v $(STATE_VOLUME):/dst \
+				-v "$$(dirname $(ENV_FILE))":/src:ro \
+				alpine sh -c 'test -f /src/.env && cp /src/.env /dst/.env && chown $(VOL_UID):$(VOL_GID) /dst/.env && chmod 600 /dst/.env' \
+				|| { echo "❌ Failed to seed .env into volume $(STATE_VOLUME)"; exit 1; }; \
+			docker run --rm -v $(STATE_VOLUME):/s:ro alpine sh -c 'test -f /s/.env' \
+				|| { echo "❌ Volume seed verification failed"; exit 1; }; \
+			echo "   ✓ Volume seeded — 'make secrets-restore' refreshes it from a stash anytime"; \
+		fi; \
+	else \
+		echo "   ℹ  Volume $(STATE_VOLUME) absent or STATE_STORAGE=$(STATE_STORAGE) — no volume .env to seed"; \
+	fi
 	@echo "✓ Init complete. Edit $(ENV_FILE) then run 'make setup'"
 
 # =============================================================================
@@ -310,6 +350,29 @@ setup:
 		export OPENCLAW_STATE_DIR="$(OPENCLAW_STATE_DIR)" && \
 		$(ORCHESTRATE_DIR)/scripts/setup-openclaw-triad.sh --non-interactive \
 			$(if $(filter true,$(DOCKER_ENABLE)),--docker,)
+	@# Volume mode (PR #13): setup generates into the HOST state dir; the
+	@# container reads the docker volume. Mirror the generated scaffolding
+	@# into the volume ONLY when the volume exists — never clobber: skip
+	@# files already present (config secrets etc.), copy the missing rest,
+	@# chown to the runtime pair. First-boot route is 'make volume-seed'.
+	@# NB: targets are made RELATIVE (.${t}) — the raw ${f#/src} strip
+	@# yields an ABSOLUTE path (/a/f1 -> mkdir at container root, not
+	@# inside /dst). Caught in local simulation before this shipped.
+	@if [ "$(STATE_STORAGE)" = "volume" ] && docker volume inspect $(STATE_VOLUME) >/dev/null 2>&1; then \
+		echo "   📥 Mirroring generated scaffolding into volume $(STATE_VOLUME) (no-clobber)"; \
+		docker run --rm \
+			-v $(STATE_VOLUME):/dst \
+			-v $(OPENCLAW_STATE_DIR):/src:ro \
+			alpine sh -c 'cd /dst && find /src -type f | while read -r f; do t=.$${f#/src}; case "$$t" in ./.env) continue;; esac; d=$$(dirname "$$t"); [ -d "$$d" ] || mkdir -p "$$d"; [ -e "$$t" ] || cp "$$f" "$$t"; done; chown -R $(VOL_UID):$(VOL_GID) /dst' \
+			|| { echo "❌ Failed to mirror scaffolding into volume $(STATE_VOLUME)"; exit 1; }; \
+		echo "   ✓ Existing volume files untouched; missing scaffolding mirrored (owner $(VOL_UID):$(VOL_GID))"; \
+		if ! docker run --rm -v $(STATE_VOLUME):/s:ro alpine sh -c 'test -f /s/.env' 2>/dev/null; then \
+			echo "   ⚠  Volume $(STATE_VOLUME) still has NO .env — the mirror never writes one (host .env is the staging copy)."; \
+			echo "      Run 'make secrets-restore' with real keys in the stash before 'make docker-up'."; \
+		fi; \
+	else \
+		echo "   ℹ  Volume $(STATE_VOLUME) absent or STATE_STORAGE=$(STATE_STORAGE) — state stays on the host path"; \
+	fi
 	@echo "✓ Setup complete — re-run 'make setup' any time you change .env"
 
 # =============================================================================
