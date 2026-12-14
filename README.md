@@ -141,8 +141,41 @@ catches a compose file whose storage mode contradicts the platform.
 | `make status` | Deployment + state health (mode-aware) |
 | `make agents` | Show roster and preset |
 | `make telegram` | Register the Telegram channel (once, post-boot) |
+| `make vpn-verify` | *(optional cloak)* VPN commissioning check — refuses on unsealed keys |
+| `make vpn-up` / `vpn-down` | Bring the WireGuard tunnel up / down (root one-shots, journaled) |
+| `make vpn-status` | Egress health: `0` ok · `1` defect · `3` indeterminate |
+| `make vpn-rotate` | Switch exit country: `sudo make vpn-rotate EXIT=CH NOTE="reason"` |
 | `make clean` | Remove containers + image (state preserved) |
 | `make wipe` | ☣️ Remove ALL state incl. the volume (typed confirmation) |
+
+## VPN (optional privacy cloak)
+
+Optional WireGuard egress routing with formal, journaled exit-country
+rotation. **Off by default** — nothing changes until you stage configs and
+run the targets.
+
+- **Root-managed.** `vpn-up`/`vpn-down`/`vpn-rotate` need root (wg-quick,
+  `/etc/wireguard/`, a root:700 config dir). `vpn-status` is read-only.
+  Never grant agents or containers sudo or group access to these paths.
+- **Keys never enter git or any env file.** WireGuard private keys are
+  secrets: restore them from the secrets stash to
+  `/opt/triad/state/vpn/exits/<cc>.conf`, `chown root:root`, `chmod 600`.
+  `vpn-verify` refuses on anything less.
+- **Journaled before acting.** Rotations append to the deploy journal
+  *first* (mandatory `NOTE=`), then flip the active symlink. `vpn-up` /
+  `vpn-down` record their transitions with the real exit code.
+- **Read-only status, watchdog exit codes.** `vpn-status` exits `0`/`1`/`3`
+  (ok / defect / indeterminate) and never heals or loops. Wire it into an
+  existing scheduler as a one-shot; do not add a second runner.
+- **Fail-open, loudly.** Tunnel down = egress on the bare host IP *and*
+  `vpn-status` exits `1` so your pager fires. Fail-closed (kill-switch)
+  is deliberately deferred.
+- **Rotation policy.** Exit configs are country codes only
+  (`VPN_EXITS_OK`); adding an exit is a deliberate change, and
+  `vpn-rotate` refuses any exit without a staged config.
+
+Commissioning: stage configs → `vpn-verify` → `vpn-up` → verify SSH
+still responds → `vpn-status` against `VPN_EXPECT=<CC>`.
 
 ## Configuration highlights
 

@@ -891,6 +891,143 @@ status:
 		echo "   Stash:   not yet saved (run 'make secrets-save')"
 
 # =============================================================================
+# VPN / WIREGUARD (privacy cloak, optional) — root-managed, journaled
+#
+# Conventions (same as the watchdog targets):
+#   1. Every target is a READ or a ONE-SHOT. Nothing here schedules or
+#      loops — the gateway automation remains the sole scheduler of record;
+#      a second runner would double-page and manufacture noise.
+#   2. Private keys are secrets: root:root mode 600, restored from the
+#      secrets stash to VPN_CONF_DIR, never in the repo, never in an agent
+#      context. vpn-verify refuses loudly otherwise.
+#   3. Exit rotations are JOURNALED BEFORE they happen, rider-override
+#      style: an unexplained change of the apparent exit country must be
+#      impossible. vpn-up/vpn-down journal their transitions too.
+#   4. Exit codes mirror watchdog convention: 0 healthy, 1 defect,
+#      3 indeterminate.
+#   5. Root required for vpn-up/vpn-down/vpn-rotate (wg-quick, /etc/
+#      wireguard, and the root-owned conf dir). vpn-status is read-only
+#      and runs as any user that can reach wg/ip. NEVER grant an agent
+#      or container sudo or group access to these paths.
+#   6. Fail-open, loudly: tunnel down = egress continues on the bare host
+#      IP and vpn-status exits 1 (defect) so the pager fires. Fail-closed
+#      (kill-switch) is deliberately deferred until stability is proven —
+#      a VPN hiccup must not become an outage in the one environment.
+# =============================================================================
+
+VPN_IF        ?= proton0
+VPN_CONF_DIR  ?= /opt/triad/state/vpn
+VPN_EXITS_DIR ?= $(VPN_CONF_DIR)/exits
+VPN_ACTIVE    ?= $(VPN_CONF_DIR)/active.conf
+VPN_ETC_CONF  ?= /etc/wireguard/$(VPN_IF).conf
+VPN_JOURNAL   ?= /opt/triad/logs/deploy-events.log
+VPN_STALE_SEC ?= 180
+VPN_EXPECT    ?=
+# Ratified exit set — country codes only, never city names or endpoints.
+# Adding an exit is a Tier B change (new config + this list, one PR).
+VPN_EXITS_OK  := CH CY
+
+.PHONY: vpn-verify vpn-up vpn-down vpn-status vpn-rotate vpn-journal-check
+
+# --- vpn-verify: commissioning / post-rebuild ritual. Refuses loud on any
+# defect that would silently break the cloak: missing pieces, bad perms,
+# placeholder configs, world-readable keys.
+vpn-verify:
+	@test -x $$(command -v wg)       || { echo "vpn-verify: REFUSING: wg not installed" >&2; exit 1; }
+	@test -x $$(command -v wg-quick) || { echo "vpn-verify: REFUSING: wg-quick not installed" >&2; exit 1; }
+	@test -f $(VPN_ACTIVE)           || { echo "vpn-verify: REFUSING: no active config (secrets not restored?)" >&2; exit 1; }
+	@PERMS=$$(stat -c '%a %U' $(VPN_ACTIVE) 2>/dev/null); \
+	case "$$PERMS" in \
+		*"600 root"*|*"400 root"*) ;; \
+		*) echo "vpn-verify: REFUSING: active.conf must be root-owned mode 600, got '$$PERMS' — private key would be exposed" >&2; exit 1;; \
+	esac
+	@if grep -qiE 'TEMPLATE|YOUR_|PLACEHOLDER' $(VPN_ACTIVE); then \
+		echo "vpn-verify: REFUSING: active.conf contains placeholder text" >&2; exit 1; fi
+	@grep -q 'AllowedIPs = 0.0.0.0/0' $(VPN_ACTIVE) \
+		|| echo "vpn-verify: WARN: AllowedIPs is not 0.0.0.0/0 — partial-cloak policy, on the record" >&2
+	@for e in $(VPN_EXITS_OK); do \
+		f=$(VPN_EXITS_DIR)/$$(echo $$e | tr 'A-Z' 'a-z').conf; \
+		test -f $$f || echo "vpn-verify: WARN: rotation partner missing: $$f (rotation to it will refuse)" >&2; \
+	done
+	@# Perms of the conf dir itself: the agent/container must not be able
+	@# to traverse into the key material (owner-only paths).
+	@DIRPERM=$$(stat -c '%a %U' $(VPN_CONF_DIR) 2>/dev/null); \
+	case "$$DIRPERM" in \
+		*"700 root"*|*"600 root"*) ;; \
+		*) echo "vpn-verify: WARN: $(VPN_CONF_DIR) should be root-owned mode 700, got '$$DIRPERM'" >&2 ;; \
+	esac
+	@echo "vpn-verify: OK — wg present, active config valid, keys sealed"
+
+vpn-journal-check:
+	@test -f $(VPN_JOURNAL) || { mkdir -p $$(dirname $(VPN_JOURNAL)); touch $(VPN_JOURNAL); }
+
+# --- vpn-up / vpn-down: one-shots, idempotent, journaled. Journal lines are
+# written by a SINGLE recipe line each (one shell), so the exit code captured
+# in $rc below is the real one — the 017 lesson: the instrument that audits
+# the transition must not record fiction.
+vpn-up: vpn-journal-check
+	@if ip link show $(VPN_IF) >/dev/null 2>&1; then \
+		echo "vpn-up: already up ($(VPN_IF)) — nothing done"; exit 0; fi
+	@if [ -f $(VPN_ACTIVE) ]; then install -m 600 $(VPN_ACTIVE) $(VPN_ETC_CONF); \
+	else echo "vpn-up: REFUSING: no active config" >&2; exit 1; fi
+	@if wg-quick up $(VPN_IF); then \
+		printf '%s vpn-up exit=%s note=intent-journaled-ok\n' "$$(date -u +%FT%TZ)" "0" >> $(VPN_JOURNAL); \
+		echo "vpn-up: UP — VERIFY SSH still responds before logging out"; \
+	else \
+		rc=$$?; \
+		printf '%s vpn-up exit=%s note=failed-fail-open-on-bare-ip\n' "$$(date -u +%FT%TZ)" "$$rc" >> $(VPN_JOURNAL); \
+		echo "vpn-up: wg-quick FAILED (exit $$rc) — world is FAIL-OPEN on bare host IP" >&2; exit 1; \
+	fi
+
+vpn-down: vpn-journal-check
+	@if wg-quick down $(VPN_IF) 2>/dev/null; then \
+		printf '%s vpn-down exit=0 note=fail-open-on-bare-ip\n' "$$(date -u +%FT%TZ)" >> $(VPN_JOURNAL); \
+		echo "vpn-down: DOWN — egress is now on the bare host IP (expected fail-open)"; \
+	else \
+		printf '%s vpn-down exit=0 note=interface-not-up-noop\n' "$$(date -u +%FT%TZ)" >> $(VPN_JOURNAL); \
+		echo "vpn-down: $(VPN_IF) not up (no-op)"; \
+	fi
+
+# --- vpn-status: READ. Exit 0 healthy, 1 defect (down / stale handshake /
+# wrong exit country), 3 indeterminate (geo lookup unavailable). NEVER heals,
+# NEVER schedules — diagnosis and cure travel the PR path like everything
+# else. Intended as a one-shot for the gateway automation: it exits nonzero
+# so an existing watchdog-style pager fires; the Makefile never loops.
+vpn-status:
+	@if ! ip link show $(VPN_IF) >/dev/null 2>&1; then \
+		echo "vpn-status: DEFECT — $(VPN_IF) down; egress on bare host IP (fail-open)" >&2; exit 1; fi
+	@if [ -z "$(VPN_EXPECT)" ]; then \
+		echo "vpn-status: INDETERMINATE — VPN_EXPECT not set; supply VPN_EXPECT=<CC> or wire it after rotation" >&2; exit 3; fi
+	@HS=$$(wg show $(VPN_IF) latest-handshakes 2>/dev/null | awk '{print $$2}' | head -1); \
+	NOW=$$(date +%s); AGE=$$(($$NOW - $${HS:-0})); \
+	if [ "$$AGE" -gt $(VPN_STALE_SEC) ]; then \
+		echo "vpn-status: DEFECT — stale handshake ($${AGE}s > $(VPN_STALE_SEC)s)" >&2; exit 1; fi
+	@GEO=$$(curl -sf --max-time 10 https://api.ip.sb/geoip 2>/dev/null | grep -o '"country_code":"[A-Z]*"' | cut -d'"' -f4); \
+	case "$$GEO" in \
+		"$(VPN_EXPECT)") echo "vpn-status: OK — egress country matches $(VPN_EXPECT), handshake $${AGE}s old"; exit 0;; \
+		"") echo "vpn-status: INDETERMINATE — geo lookup unavailable; handshake fresh ($${AGE}s)" >&2; exit 3;; \
+		*) echo "vpn-status: DEFECT — egress country $$GEO != expected $(VPN_EXPECT) — UNJOURNALED ROTATION OR LEAK" >&2; exit 1;; \
+	esac
+
+# --- vpn-rotate: one-shot, journaled FIRST (rider-governance style).
+# Usage: make vpn-rotate EXIT=CH NOTE="why, on the record"
+# VPN_EXPECT defaults to EXIT so the pin and the symlink cannot disagree:
+# the status check always runs against the exit the operator just armed.
+vpn-rotate: vpn-journal-check
+	@if [ -z "$$NOTE" ]; then echo "vpn-rotate: REFUSING: NOTE is mandatory — rotations without justification don't happen" >&2; exit 1; fi
+	@if ! echo "$(VPN_EXITS_OK)" | grep -qw "$(EXIT)" || [ -z "$(EXIT)" ]; then \
+		echo "vpn-rotate: REFUSING: exit '$(EXIT)' not in ratified set [$(VPN_EXITS_OK)] — adding an exit is a Tier B PR" >&2; exit 1; fi
+	@test -f $(VPN_EXITS_DIR)/$(shell echo $(EXIT) | tr 'A-Z' 'a-z').conf \
+		|| { echo "vpn-rotate: REFUSING: no config staged for exit $(EXIT)" >&2; exit 1; }
+	@if [ -n "$(VPN_EXPECT)" ] && [ "$(VPN_EXPECT)" != "$(EXIT)" ]; then \
+		echo "vpn-rotate: NOTE: VPN_EXPECT was pinned to $(VPN_EXPECT); EXIT $(EXIT) takes precedence for this run — pin it via VPN_EXPECT for future runs" >&2; fi
+	@printf '%s vpn-rotate from=%s to=%s note="%s"\n' \
+		"$$(date -u +%FT%TZ)" "$(VPN_EXPECT)" "$(EXIT)" "$(NOTE)" >> $(VPN_JOURNAL); \
+	ln -sfn $(VPN_EXITS_DIR)/$(shell echo $(EXIT) | tr 'A-Z' 'a-z').conf $(VPN_ACTIVE); \
+	echo "vpn-rotate: journal written, active -> $(EXIT) (status checks this run expect $(EXIT))"
+	@echo "vpn-rotate: Now: sudo make vpn-down && sudo make vpn-up VPN_EXPECT=$(EXIT)"
+
+# =============================================================================
 # HELP
 # =============================================================================
 
@@ -922,6 +1059,11 @@ help:
 	@echo "  make watchdog-once    One commissioning cycle (automation stays the runner)"
 	@echo "  make watchdog-override  Rider override template (rider_id auto-filled)"
 	@echo "  make watchdog-override-status  Show the active/absent override"
+	@echo "  make vpn-verify       VPN commissioning check (post-rebuild ritual)"
+	@echo "  make vpn-up           Bring the WireGuard tunnel up (root, one-shot)"
+	@echo "  make vpn-down         Take the tunnel down (fail-open, journaled)"
+	@echo "  make vpn-status       Egress health: 0 ok / 1 defect / 3 indeterminate"
+	@echo "  make vpn-rotate       Switch exit country (journaled, NOTE required)"
 	@echo "  make wipe             DANGER: remove ALL state (confirm required)"
 	@echo "  make logs             Follow gateway logs"
 	@echo "  make logs-system      Last 100 lines of logs"
@@ -939,6 +1081,9 @@ help:
 	@echo "  WATCHDOG_SCRIPT / WATCHDOG_HEARTBEAT / WATCHDOG_OVERRIDE (container paths)"
 	@echo "  WATCHDOG_STALE_MIN    (default 20 — heartbeat older than this = defect)"
 	@echo "  RIDER_ID=<id>         (override; default: TELEGRAM_USER_ID from secrets stash)"
+	@echo "  VPN_IF / VPN_CONF_DIR / VPN_EXITS_DIR / VPN_ACTIVE (paths)"
+	@echo "  VPN_STALE_SEC         (default 180 — handshake older than this = defect)"
+	@echo "  VPN_EXPECT            (current expected exit country, e.g. VPN_EXPECT=CH)"
 	@echo ""
 	@echo "Workflow:"
 	@echo "  1. make init"
