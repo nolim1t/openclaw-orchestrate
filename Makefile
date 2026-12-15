@@ -300,7 +300,7 @@ secrets-save:
 	@chmod 600 "$(SECRETS_STASH)"
 	@echo "   ✓ Local stash: $(SECRETS_STASH)"
 	@if [ -x "$(PROTON_DRIVE_CMD)" ]; then \
-		"$(PROTON_DRIVE_CMD)" filesystem upload -f remove -d merge \
+		"$(PROTON_DRIVE_CMD)" filesystem upload -f replace \
 			"$(SECRETS_STASH)" "$(PROTON_REMOTE_FOLDER)"; \
 		echo "   ✓ Remote mirror: $(PROTON_REMOTE_FOLDER)/$(PROTON_SECRETS_FILE)"; \
 	else \
@@ -470,7 +470,7 @@ stash-volume:
 			cp /src/$$f /dst/; \
 		done'
 	@chmod 600 "$(STASH_DIR)/.env"
-	"$(PROTON_DRIVE_CMD)" filesystem upload -f remove -d merge \
+	"$(PROTON_DRIVE_CMD)" filesystem upload -f replace \
 		"$(STASH_DIR)/openclaw.json" \
 		"$(STASH_DIR)/.env" \
 		"$(PROTON_REMOTE_FOLDER)"
@@ -485,7 +485,7 @@ stash-bind:
 		cp "$(OPENCLAW_STATE_DIR)/$$f" "$(STASH_DIR)/"; \
 	done
 	@chmod 600 "$(STASH_DIR)/.env"
-	"$(PROTON_DRIVE_CMD)" filesystem upload -f remove -d merge \
+	"$(PROTON_DRIVE_CMD)" filesystem upload -f replace \
 		"$(STASH_DIR)/openclaw.json" \
 		"$(STASH_DIR)/.env" \
 		"$(PROTON_REMOTE_FOLDER)"
@@ -493,7 +493,7 @@ stash-bind:
 
 backup-offsite: backup stash
 	@echo "☁️  Uploading archive to $(PROTON_REMOTE_FOLDER)..."
-	"$(PROTON_DRIVE_CMD)" filesystem upload -f remove -d merge "$(BACKUP_ARCHIVE)" "$(PROTON_REMOTE_FOLDER)"
+	"$(PROTON_DRIVE_CMD)" filesystem upload -f replace "$(BACKUP_ARCHIVE)" "$(PROTON_REMOTE_FOLDER)"
 	@echo "✓ Offsite sync complete — Proton Drive retains prior versions."
 
 restore-volume:
