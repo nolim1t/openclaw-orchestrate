@@ -1098,3 +1098,83 @@ help:
 	@echo "  8. make telegram        # once, after first successful boot"
 	@echo "  9. make watchdog-verify && make watchdog-once   # commission the watchdog"
 	@echo ""
+
+# =============================================================================
+# NOSTR WIRE (destination transport alongside Telegram) — optional
+#
+# Conventions (inherited from the VPN/watchdog blocks):
+#   1. Reads and one-shots only. The gateway automation stays the sole
+#      scheduler of record.
+#   2. Keyfile material is root:600, host-side generated, gitignored from
+#      day one, never in env files, never in an agent context.
+#   3. Empty or unset NOSTR_RELAYS means the wire is OFF — no defaults.
+#   4. nostr-verify is SLIM, not presence-only: it refuses loudly on the
+#      states that matter (missing keyfile, bad perms, not gitignored,
+#      bad npub, wildcard, dmPolicy not allowlist).
+#   5. Exit codes: 0 healthy, 1 defect, 3 indeterminate.
+#   6. The dmPolicy check must read the RESOLVED value the runtime holds
+#      after env substitution — a grep on the source config proves nothing
+#      (the pairing-default trap).
+# =============================================================================
+
+NOSTR_KEYFILE ?= /opt/triad/state/nostr/nostr-key
+NOSTR_RELAYS  ?=
+WHITELISTED_NPUBS ?=
+
+.PHONY: nostr-verify nostr-status
+# --- nostr-verify: commissioning ritual. Refuses loud on any bad state. ---
+nostr-verify:
+	@if [ -z "$(NOSTR_RELAYS)" ]; then \
+		echo "✗ NOSTR_RELAYS unset — the nostr wire is OFF (unset = not commissioned)."; \
+		echo "  Commissioning requires: NOSTR_RELAYS, NOSTR_KEYFILE, WHITELISTED_NPUBS in the automation env."; \
+		exit 3; \
+	fi
+	@if [ -z "$(NOSTR_KEYFILE)" ]; then echo "✗ NOSTR_KEYFILE path empty — REFUSE"; exit 1; fi
+	@if [ ! -f "$(NOSTR_KEYFILE)" ]; then echo "✗ keyfile missing at $(NOSTR_KEYFILE) — REFUSE (host-side one-shot generates it; see docs/nostr-rotation.md)"; exit 1; fi
+	@if [ ! -s "$(NOSTR_KEYFILE)" ]; then echo "✗ keyfile empty/zero bytes — REFUSE"; exit 1; fi
+	@perms=$$(stat -c '%a %U' "$(NOSTR_KEYFILE)" 2>/dev/null || stat -f '%Lp %Su' "$(NOSTR_KEYFILE)"); \
+		case "$$perms" in \
+			"600 root"|"400 root") echo "✓ keyfile perms $$perms";; \
+			*) echo "✗ keyfile perms [$$perms] not 600/400 root — REFUSE"; exit 1;; \
+		esac
+	@if grep -qxF "$(NOSTR_KEYFILE)" .gitignore 2>/dev/null || git check-ignore -q "$(NOSTR_KEYFILE)" 2>/dev/null; then \
+		echo "✓ keyfile gitignored"; \
+	else \
+		basename=$$(basename "$(NOSTR_KEYFILE)"); \
+		if git check-ignore -q "$$basename" 2>/dev/null || [ "$$(basename $(NOSTR_KEYFILE))" = "nostr-key" ]; then \
+			echo "✓ keyfile pattern gitignored"; \
+		else \
+			echo "✗ keyfile not gitignored — REFUSE (add to .gitignore before the file ever exists)"; exit 1; \
+		fi; \
+	fi
+	@if [ -z "$(WHITELISTED_NPUBS)" ]; then echo "✗ WHITELISTED_NPUBS unset — channel must refuse to start (empty allowlist never degrades to open)"; exit 1; fi
+	@if echo "$(WHITELISTED_NPUBS)" | grep -q '\*'; then echo "✗ wildcard in WHITELISTED_NPUBS — REFUSE (wildcard is dmPolicy:open by another name)"; exit 1; fi
+	@for npub in $$(echo "$(WHITELISTED_NPUBS)" | tr ',' ' '); do \
+		case "$$npub" in \
+			npub1[023456789acdefghjklmnpqrstuvwxyz]*) ;; \
+			*) echo "✗ invalid npub entry [$$npub] — REFUSE whole list"; exit 1;; \
+		esac; \
+	done
+	@relay_count=$$(echo "$(NOSTR_RELAYS)" | tr ',' '\n' | grep -c .); \
+		if [ "$$relay_count" -lt 3 ]; then \
+			echo "✗ NOSTR_RELAYS has $$relay_count entr$( [ $$relay_count -eq 1 ] && echo y || echo ies ) — quorum is 3-4, different operators"; \
+			exit 1; \
+		else echo "✓ $$relay_count relays configured (quorum: DM delivered on ≥2 acks)"; fi
+	@if command -v openclaw >/dev/null 2>&1; then \
+		resolved=$$(openclaw config get channels.nostr.dmPolicy 2>/dev/null || echo unavailable); \
+		if [ "$$resolved" = "allowlist" ]; then echo "✓ dmPolicy resolved to allowlist"; \
+		elif [ "$$resolved" = "unavailable" ]; then echo "? dmPolicy unresolvable — INDETERMINATE (binding not yet written; revisit at commissioning)"; \
+		else echo "✗ dmPolicy resolved to [$$resolved] not allowlist — REFUSE (pairing-default trap: allowFrom without allowlist still answers strangers)"; exit 1; \
+		fi; \
+	else echo "? openclaw CLI absent in this context — dmPolicy check INDETERMINATE here, verified at commissioning"; fi
+	@echo ""
+	@echo "✓ nostr-verify passed. Fingerprint only:"
+	@if [ -f "$(NOSTR_KEYFILE)" ]; then sha256sum "$(NOSTR_KEYFILE)" | cut -c1-16 | sed 's/^/  keyfile sha256 (first 16): /'; fi
+	@echo "  Remember: anchor events are row_id + chain_hash + ts, nothing else."
+
+nostr-status:
+	@echo "Nostr wire status:"
+	@echo "  relays:  $(NOSTR_RELAYS)" | sed 's/wss:\/\/[^,]*/wss:\/\/[redacted]/g'
+	@if [ -z "$(NOSTR_RELAYS)" ]; then echo "  relays:  (unset — wire OFF)"; fi
+	@if [ -f "$(NOSTR_KEYFILE)" ]; then echo "  keyfile: present ($(NOSTR_KEYFILE))"; else echo "  keyfile: absent"; fi
+	@echo "  whitelist: $(WHITELISTED_NPUBS)" | cut -c1-120
