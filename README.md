@@ -186,8 +186,10 @@ is **OFF unless `NOSTR_RELAYS` is set** (empty/unset = not commissioned).
 
 Topology: **three npubs, one per seat, three independent host-side key
 ceremonies — never a shared seed.** Bindings are peer-scoped per seat npub,
-with fingerprints verified at binding time. Rotation: `docs/nostr-rotation.md`
-rides in the same PR — a procedure that waits for the next PR doesn't exist.
+with fingerprints verified at binding time. Rotation: `docs/nostr-rotation.md` rides in
+the same PR — a procedure that waits for the next PR doesn't exist. Key
+generation: `docs/nostr-key-ceremony.md` + `make nostr-key-init` (nak-based,
+host-side, refuses to overwrite an existing identity).
 
 Non-negotiable rules (all enforced by `make nostr-verify` as loud refusals):
 

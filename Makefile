@@ -1178,3 +1178,31 @@ nostr-status:
 	@if [ -z "$(NOSTR_RELAYS)" ]; then echo "  relays:  (unset — wire OFF)"; fi
 	@if [ -f "$(NOSTR_KEYFILE)" ]; then echo "  keyfile: present ($(NOSTR_KEYFILE))"; else echo "  keyfile: absent"; fi
 	@echo "  whitelist: $(WHITELISTED_NPUBS)" | cut -c1-120
+
+NOSTR_KEYDIR ?= $(shell dirname "$(NOSTR_KEYFILE)")
+NAK ?= nak
+
+.PHONY: nostr-key-init
+# --- nostr-key-init: host-side one-shot key generation. Root, one-shot. ---
+# Never runs inside the container; never generates into an agent context.
+# The keyfile is created once: if it already exists, this target REFUSES to
+# overwrite an identity. Identities are rotated, not regenerated in place.
+# Requires: nak (github.com/nostrability/nak) on the host PATH.
+nostr-key-init:
+	@command -v $(NAK) >/dev/null 2>&1 || { echo "✗ $(NAK) not found on host PATH — install first (go install github.com/nostrability/nak@latest). Ceremony stays host-side."; exit 3; }
+	@if [ -e "$(NOSTR_KEYFILE)" ]; then echo "✗ keyfile already exists at $(NOSTR_KEYFILE) — REFUSE to overwrite an identity. Rotate via docs/nostr-rotation.md instead."; exit 1; fi
+	@if [ "$$(id -u)" -ne 0 ]; then echo "✗ not root — key material is root:600, ceremony is host-side and root-run"; exit 1; fi
+	@mkdir -p "$(NOSTR_KEYDIR)" && chmod 700 "$(NOSTR_KEYDIR)"
+	@grep -qE "^$(basename $(NOSTR_KEYFILE))$$" .gitignore 2>/dev/null || { echo "✗ keyfile basename not in .gitignore — REFUSE. Key material must be ignored before it exists."; exit 1; }
+	@umask 077 && $(NAK) key generate > "$(NOSTR_KEYFILE)" 2>/dev/null
+	@chmod 600 "$(NOSTR_KEYFILE)"
+	@echo "✓ keyfile written: $(NOSTR_KEYFILE) (root:600)"
+	@echo ""
+	@echo "Next steps — the ceremony, in order (docs/nostr-key-ceremony.md):"
+	@echo "  1. Show the npub to the triad (safe, public):"
+	@echo "     nak key convert < $(NOSTR_KEYFILE) | grep npub"
+	@echo "  2. Run: make nostr-verify"
+	@echo "  3. NEVER print the private key or any mnemonic into a chat, journal,"
+	@echo "     or agent context. Fingerprint only."
+	@echo "  4. Journal the ceremony (fingerprint, date, witnesses) per"
+	@echo "     docs/nostr-rotation.md."
