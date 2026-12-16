@@ -1117,6 +1117,11 @@ help:
 #      (the pairing-default trap).
 # =============================================================================
 
+# Keyfile owner: the runtime user that reads the key to sign DMs/anchors.
+# Containers run as this user, so root:600 would be unreadable by the one
+# process that needs it. The boundary is: mode 600, one owner, never
+# world-readable, never in an agent context. Root still generates.
+NOSTR_KEY_OWNER ?= triadops
 NOSTR_KEYFILE ?= /opt/triad/state/nostr/nostr-key
 NOSTR_RELAYS  ?=
 WHITELISTED_NPUBS ?=
@@ -1132,10 +1137,10 @@ nostr-verify:
 	@if [ -z "$(NOSTR_KEYFILE)" ]; then echo "✗ NOSTR_KEYFILE path empty — REFUSE"; exit 1; fi
 	@if [ ! -f "$(NOSTR_KEYFILE)" ]; then echo "✗ keyfile missing at $(NOSTR_KEYFILE) — REFUSE (host-side one-shot generates it; see docs/nostr-rotation.md)"; exit 1; fi
 	@if [ ! -s "$(NOSTR_KEYFILE)" ]; then echo "✗ keyfile empty/zero bytes — REFUSE"; exit 1; fi
-	@perms=$$(stat -c '%a %U' "$(NOSTR_KEYFILE)" 2>/dev/null || stat -f '%Lp %Su' "$(NOSTR_KEYFILE)"); \
+	@NOSTR_KEY_OWNER=$(NOSTR_KEY_OWNER) perms=$$(stat -c '%a %U' "$(NOSTR_KEYFILE)" 2>/dev/null || stat -f '%Lp %Su' "$(NOSTR_KEYFILE)"); \
 		case "$$perms" in \
-			"600 root"|"400 root") echo "✓ keyfile perms $$perms";; \
-			*) echo "✗ keyfile perms [$$perms] not 600/400 root — REFUSE"; exit 1;; \
+			"600 $(NOSTR_KEY_OWNER)"|"400 $(NOSTR_KEY_OWNER)"|"600 root"|"400 root") echo "✓ keyfile perms $$perms";; \
+			*) echo "✗ keyfile perms [$$perms] not 600/400 owned by $(NOSTR_KEY_OWNER) (or root) — REFUSE"; exit 1;; \
 		esac
 	@if grep -qxF "$(NOSTR_KEYFILE)" .gitignore 2>/dev/null || git check-ignore -q "$(NOSTR_KEYFILE)" 2>/dev/null; then \
 		echo "✓ keyfile gitignored"; \
@@ -1195,8 +1200,9 @@ nostr-key-init:
 	@mkdir -p "$(NOSTR_KEYDIR)" && chmod 700 "$(NOSTR_KEYDIR)"
 	@grep -qE "^$(basename $(NOSTR_KEYFILE))$$" .gitignore 2>/dev/null || { echo "✗ keyfile basename not in .gitignore — REFUSE. Key material must be ignored before it exists."; exit 1; }
 	@umask 077 && $(NAK) key generate > "$(NOSTR_KEYFILE)" 2>/dev/null
+	@chown $(NOSTR_KEY_OWNER):$(NOSTR_KEY_OWNER) "$(NOSTR_KEYFILE)"
 	@chmod 600 "$(NOSTR_KEYFILE)"
-	@echo "✓ keyfile written: $(NOSTR_KEYFILE) (root:600)"
+	@echo "✓ keyfile written: $(NOSTR_KEYFILE) (600, owned by $(NOSTR_KEY_OWNER) — readable by the runtime, no one else)"
 	@echo ""
 	@echo "Next steps — the ceremony, in order (docs/nostr-key-ceremony.md):"
 	@echo "  1. Show the npub to the triad (safe, public):"

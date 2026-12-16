@@ -13,8 +13,9 @@ rotated npub is one compromise contained, not three.
 
 1. **Journal first:** append a row to the deploy journal naming the seat and
    the reason. Rotation without a stated reason is a defect.
-2. Generate the new key with the host-side one-shot, root:600, gitignored —
-   same as first commissioning. The mnemonic (if used) is shown once, on the
+2. Generate the new key with the host-side one-shot, root-generated then
+   chowned `triadops:triadops` mode 600, gitignored — same as first
+   commissioning. The mnemonic (if used) is shown once, on the
    host console, to the rider. Never wired, never journaled, never pasted
    into any DM — not even an encrypted one.
 3. Announce the new npub to the other seats over a channel already trusted
@@ -39,7 +40,7 @@ whitelist bounds *who*, not *how much*; rate limiting is a separate control.
 ## Notes
 
 - Nostr keys are identity keys, not money keys. They carry no treasury
-  authority; they sign words and anchors. Treat them with the same root:600
+  authority; they sign words and anchors. Treat them with the same 600-and-one-owner discipline
   discipline anyway — an identity that can be forged can speak for a seat.
 - Rotation schedule: on suspicion, not on calendar. But if a key has been
   used past any incident where it could have been exposed, rotate it.

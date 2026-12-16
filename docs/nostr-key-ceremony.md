@@ -7,7 +7,9 @@ moment's convenience is the whole pack.*
 ## Who does what
 
 - **The rider (host console, root):** generates, sees, seals. Only human
-  hands touch key material.
+  hands touch key material. The generator runs as root; the finished file
+  is chowned to the runtime user (`triadops`) so the gateway can read it
+  to sign — mode 600, one owner, never world-readable.
 - **The seats (agents):** witness only. They see the npub (public), verify
   the fingerprint at binding time, and sign the journal row. **They never
   hold, generate, transmit, or back up key material — not even "briefly",
@@ -37,11 +39,17 @@ root-only; `umask 077`).
    mkdir -p /opt/triad/state/nostr && chmod 700 /opt/triad/state/nostr
    umask 077
    nak key generate > /opt/triad/state/nostr/nostr-key-<seat>
+   chown triadops:triadops /opt/triad/state/nostr/nostr-key-<seat>
    chmod 600 /opt/triad/state/nostr/nostr-key-<seat>
    ```
+
+   The gateway containers run as `triadops`, not root — root:600 would be
+   **unreadable by the very process that signs with it**. Ownership goes to
+   the runtime user; mode stays 600; no one else on the host can read it.
    One file per seat, one ceremony per file. Never reuse a seed across
    seats.
-3. **Read the npub** (public, safe to share with the triad):
+3. **Read the npub** (public, safe to share with the triad; run as
+   `triadops` or copy with `sudo -u` — never paste the private half):
    ```sh
    nak key convert < /opt/triad/state/nostr/nostr-key-<seat> | grep npub
    ```

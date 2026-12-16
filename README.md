@@ -193,7 +193,8 @@ host-side, refuses to overwrite an existing identity).
 
 Non-negotiable rules (all enforced by `make nostr-verify` as loud refusals):
 
-- **Keys:** keyfile material is root:600, host-side one-shot generation,
+- **Keys:** keyfile material is mode 600 owned by the runtime user
+  (`triadops`), generated host-side by root as a one-shot,
   gitignored from day one, never in env files, never in an agent context.
   The env var carries the *path*; the file holds the *material*.
 - **Mnemonic:** a BIP-39 seed phrase is the master secret that outranks every
