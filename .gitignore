@@ -145,3 +145,9 @@ backups/
 # Docker local overrides (may contain env_file paths or registry creds)
 docker-compose.override.yml
 docker.env.local
+
+# Nostr key material — path lives in env, material never in the repo
+nostr-key
+nostr-key.*
+*.nostr-secret
+/opt/triad/state/nostr/

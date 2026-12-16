@@ -177,6 +177,53 @@ run the targets.
 Commissioning: stage configs → `vpn-verify` → `vpn-up` → verify SSH
 still responds → `vpn-status` against `VPN_EXPECT=<CC>`.
 
+## Nostr (destination wire alongside Telegram)
+
+Telegram stays the working wire until the Nostr wire is proven steady **and**
+relay redundancy exists — losing the fallback before the replacement's
+redundancy is how committees go dark. This section ships the scaffolding; it
+is **OFF unless `NOSTR_RELAYS` is set** (empty/unset = not commissioned).
+
+Topology: **three npubs, one per seat, three independent host-side key
+ceremonies — never a shared seed.** Bindings are peer-scoped per seat npub,
+with fingerprints verified at binding time. Rotation: `docs/nostr-rotation.md` rides in
+the same PR — a procedure that waits for the next PR doesn't exist. Key
+generation: `docs/nostr-key-ceremony.md` + `make nostr-key-init` (nak-based,
+host-side, refuses to overwrite an existing identity).
+
+Non-negotiable rules (all enforced by `make nostr-verify` as loud refusals):
+
+- **Keys:** keyfile material is mode 600 owned by the runtime user
+  (`triadops`), generated host-side by root as a one-shot,
+  gitignored from day one, never in env files, never in an agent context.
+  The env var carries the *path*; the file holds the *material*.
+- **Mnemonic:** a BIP-39 seed phrase is the master secret that outranks every
+  derived key. Host-side ceremony, shown once on the host console to the
+  owner, never wired, never journaled, never pasted into any DM — not even an
+  encrypted one. Backups cross wires by the owner's hand only.
+- **Whitelist:** `WHITELISTED_NPUBS` with `dmPolicy: "allowlist"` — both
+  halves required. Unset = channel refuses to start; empty never degrades to
+  "allow everyone"; wildcards refused; invalid npubs refuse the whole list.
+  Note the pairing-default trap: `allowFrom` without `allowlist` still answers
+  strangers. A whitelist bounds *who*, not *how much* — rate limiting is a
+  separate control.
+- **Relays:** 3–4 reputable public relays, different operators; a DM is
+  delivered on ≥2 acks, retry with jitter below that. The owner's own relay
+  joins in steady state on a separate VPS in a separate region — and its URL
+  gets the same redaction rules as every other relay. **No relay URLs in
+  committed files** — slot names only, same class as the VPN endpoints.
+- **Public feed:** anchor events are `row_id` + `chain_hash` + `ts`, nothing
+  else — hard refusal on any other field. A separate broadcast kind carries
+  its own enumerated allowlist and the screenshot test: *comfortable with a
+  stranger screenshooting it forever? If not an immediate yes, it doesn't
+  publish.*
+- **openclaw.json:** human-run only. Atomic parse-merge, timestamped backup,
+  validate after write. No automation writes that file.
+
+Commissioning: env slots set → `make nostr-verify` → key ceremony → bindings
+merge (human) → re-run `nostr-verify` → watch DM delivery across ≥2 relays
+before retiring anything anywhere.
+
 ## Configuration highlights
 
 - **Secrets never enter git.** `.env` holds keys; the stash
